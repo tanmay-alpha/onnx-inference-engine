@@ -1,6 +1,7 @@
 //! Crucible WASM runtime: a small, separate pure-Rust ONNX interpreter for the
 //! browser. It is NOT the native C++ engine and supports only: Add (numpy
-//! multidirectional broadcasting), MatMul (rank-2 operands), Relu, Sigmoid,
+//! multidirectional broadcasting; legacy opset < 7 `axis` broadcasting is
+//! rejected), MatMul (rank-2 operands), Relu, Sigmoid,
 //! Softmax (opset-aware: opset >= 13 default axis -1 on that axis only;
 //! opset < 13 default axis 1 with 2-D coercion). Models must have exactly one
 //! float32 runtime input, float32 initializers, and no external data.
@@ -626,8 +627,11 @@ pub fn load_model(bytes: &[u8]) -> Result<Model, String> {
 pub fn topological_sort(nodes: &[GraphNode]) -> Result<Vec<GraphNode>, String> {
     let mut producer = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        for out_name in &node.outputs {
-            producer.entry(out_name.clone()).or_insert(i);
+        // "" marks an absent optional output, not a tensor name.
+        for out_name in node.outputs.iter().filter(|n| !n.is_empty()) {
+            if producer.insert(out_name.clone(), i).is_some() {
+                return Err(format!("tensor '{out_name}' is produced by more than one node"));
+            }
         }
     }
 
@@ -975,11 +979,23 @@ pub fn run_inference_internal(
         }
     }
 
+    // Graphs are SSA: a node output may not redefine the runtime input or an
+    // initializer (it would silently shadow it in `lookup`).
+    let g = &model.graph;
+    for out in g.nodes.iter().flat_map(|n| &n.outputs) {
+        if *out == input_vi.name
+            || g.weights.contains_key(out)
+            || g.int_initializers.contains_key(out)
+            || g.other_initializers.contains_key(out)
+        {
+            return Err(format!("tensor '{out}' is produced by a node but is also a graph input or initializer"));
+        }
+    }
+    let sorted_nodes = topological_sort(&g.nodes)?;
+
     // Computed values only; initializers are read in place via `lookup`.
     let mut computed: HashMap<String, Tensor> = HashMap::new();
     computed.insert(input_vi.name.clone(), Tensor::new(input_shape.to_vec(), input_data.to_vec()));
-
-    let sorted_nodes = topological_sort(&model.graph.nodes)?;
 
     for node in &sorted_nodes {
         let ins = &node.inputs;
@@ -997,7 +1013,11 @@ pub fn run_inference_internal(
         let x = lookup(model, &computed, &ins[0])?;
         let y = match node.op_type.as_str() {
             "MatMul" => matmul(x, lookup(model, &computed, &ins[1])?)?,
-            "Add" => add(x, lookup(model, &computed, &ins[1])?)?,
+            "Add" => {
+                let b = lookup(model, &computed, &ins[1])?;
+                check_legacy_add(node, model.opset, x, b)?;
+                add(x, b)?
+            }
             "Relu" => relu(x),
             "Sigmoid" => sigmoid(x),
             "Softmax" => softmax(x, node.attributes.get("axis").map(|a| a.i), model.opset)?,
@@ -1021,6 +1041,30 @@ pub fn run_inference_internal(
         Some(t) => Ok(t),
         None => lookup(model, &computed, output_name).cloned(),
     }
+}
+
+/// Add before opset 7 had no numpy broadcasting: without `broadcast=1` the
+/// shapes must match, and `axis` aligned B at an arbitrary position. Reject
+/// what numpy-style broadcasting would compute differently.
+fn check_legacy_add(node: &GraphNode, opset: Option<i64>, a: &Tensor, b: &Tensor) -> Result<(), String> {
+    if node.attributes.contains_key("axis") {
+        return Err(format!(
+            "Add '{}': legacy (opset < 7) 'axis' broadcasting is not supported by the WASM runtime",
+            node.name
+        ));
+    }
+    let legacy = matches!(opset, Some(v) if v < 7);
+    let broadcast = node.attributes.get("broadcast").is_some_and(|a| a.i != 0);
+    if legacy && !broadcast && a.shape != b.shape {
+        return Err(format!(
+            "Add '{}': opset {} without broadcast=1 requires equal shapes, got {:?} and {:?}",
+            node.name,
+            opset.unwrap_or_default(),
+            a.shape,
+            b.shape
+        ));
+    }
+    Ok(())
 }
 
 fn json_str(s: &str) -> String {
@@ -1448,5 +1492,66 @@ mod tests {
             .unwrap_or_else(|e| panic!("Fuzz iteration {i} failed: {e}"));
             assert!((0.0..=1.0).contains(&val), "Fuzz iteration {i} returned invalid score: {val}");
         }
+    }
+
+    fn graph_node(op: &str, inputs: &[&str], output: &str) -> GraphNode {
+        GraphNode {
+            op_type: op.into(),
+            name: output.into(),
+            inputs: inputs.iter().map(|s| s.to_string()).collect(),
+            outputs: vec![output.into()],
+            ..Default::default()
+        }
+    }
+
+    /// Model with float input X `[2]`, initializer W `[2]`, given nodes, output `out`.
+    fn tiny_model(nodes: Vec<GraphNode>, out: &str, opset: i64) -> Model {
+        let vi = |name: &str| ValueInfo { name: name.into(), elem_type: 1, shape: Some(vec![2]) };
+        let mut g = Graph { nodes, ..Default::default() };
+        g.weights.insert("W".into(), t(&[2], &[10.0, 20.0]));
+        g.inputs = vec![vi("X")];
+        g.input_names = vec!["X".into()];
+        g.outputs = vec![vi(out)];
+        g.output_names = vec![out.into()];
+        Model { graph: g, opset: Some(opset) }
+    }
+
+    #[test]
+    fn test_non_ssa_graphs_rejected() {
+        let run = |m: &Model| run_inference_internal(m, &[1.0, -1.0], &[2]);
+        let ok = tiny_model(vec![graph_node("Add", &["X", "W"], "Y")], "Y", 13);
+        assert_eq!(run(&ok).unwrap().data, vec![11.0, 19.0]);
+
+        // Two producers of Y: which one "wins" would be arbitrary.
+        let dup = tiny_model(vec![graph_node("Add", &["X", "W"], "Y"), graph_node("Relu", &["X"], "Y")], "Y", 13);
+        assert!(run(&dup).unwrap_err().contains("produced by more than one node"));
+        // A node redefining the initializer W or the input X would shadow it.
+        for out in ["W", "X"] {
+            let m = tiny_model(vec![graph_node("Relu", &["X"], out), graph_node("Add", &["X", "W"], "Y")], "Y", 13);
+            assert!(run(&m).unwrap_err().contains("also a graph input or initializer"), "{out}");
+        }
+    }
+
+    #[test]
+    fn test_legacy_add_semantics() {
+        let run = |m: &Model, shape: &[i64], data: &[f32]| run_inference_internal(m, data, shape);
+        let with_attr = |name: &str, i: i64| {
+            let mut n = graph_node("Add", &["X", "W"], "Y");
+            n.attributes.insert(name.into(), Attribute { name: name.into(), i, ..Default::default() });
+            n
+        };
+        // Opset 6 with equal shapes is plain elementwise Add.
+        let m = tiny_model(vec![graph_node("Add", &["X", "W"], "Y")], "Y", 6);
+        assert_eq!(run(&m, &[2], &[1.0, 2.0]).unwrap().data, vec![11.0, 22.0]);
+        // Opset 6 without broadcast=1 rejects differing shapes (no numpy broadcasting).
+        let mut m = tiny_model(vec![graph_node("Add", &["X", "W"], "Y")], "Y", 6);
+        m.graph.inputs[0].shape = Some(vec![2, 2]);
+        assert!(run(&m, &[2, 2], &[0.0; 4]).unwrap_err().contains("requires equal shapes"));
+        // broadcast=1 (no axis): trailing-suffix broadcasting matches numpy.
+        m.graph.nodes = vec![with_attr("broadcast", 1)];
+        assert_eq!(run(&m, &[2, 2], &[0.0; 4]).unwrap().data, vec![10.0, 20.0, 10.0, 20.0]);
+        // Legacy axis alignment is rejected rather than approximated.
+        m.graph.nodes = vec![with_attr("axis", 0)];
+        assert!(run(&m, &[2, 2], &[0.0; 4]).unwrap_err().contains("'axis' broadcasting is not supported"));
     }
 }

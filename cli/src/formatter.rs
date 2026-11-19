@@ -8,7 +8,6 @@
 //! them by "thing being printed" (info, prediction, bench stats,
 //! validate result) keeps the formatting decisions visible together.
 
-use std::ffi::{c_char, CStr};
 use std::io::Write;
 use std::path::Path;
 
@@ -20,14 +19,12 @@ pub fn format_model_info_text(info: &ModelInfo, path: &Path) -> String {
     let mut s = String::new();
     s.push_str(&format!("Model        : {}\n", path.display()));
     s.push_str(&format!("ABI version  : {}\n", info.abi_version));
-    let input_names = unsafe { read_c_str_array(info.input_names, info.num_inputs) };
-    let output_names = unsafe { read_c_str_array(info.output_names, info.num_outputs) };
-    s.push_str(&format!("Inputs       : {}\n", input_names.len()));
-    for (i, name) in input_names.iter().enumerate() {
+    s.push_str(&format!("Inputs       : {}\n", info.input_names.len()));
+    for (i, name) in info.input_names.iter().enumerate() {
         s.push_str(&format!("              [{i}] {name}\n"));
     }
-    s.push_str(&format!("Outputs      : {}\n", output_names.len()));
-    for (i, name) in output_names.iter().enumerate() {
+    s.push_str(&format!("Outputs      : {}\n", info.output_names.len()));
+    for (i, name) in info.output_names.iter().enumerate() {
         s.push_str(&format!("              [{i}] {name}\n"));
     }
     s.push_str(&format!("Initializers : {}\n", info.num_initializers));
@@ -35,20 +32,17 @@ pub fn format_model_info_text(info: &ModelInfo, path: &Path) -> String {
     s
 }
 
-/// JSON rendering of the same info block. The `shape` arrays are
-/// represented as nested arrays so the JSON is unambiguous.
+/// JSON rendering of the same info block.
 pub fn format_model_info_json(info: &ModelInfo, path: &Path) -> serde_json::Value {
-    let input_names = unsafe { read_c_str_array(info.input_names, info.num_inputs) };
-    let output_names = unsafe { read_c_str_array(info.output_names, info.num_outputs) };
     serde_json::json!({
         "model":          path.display().to_string(),
         "abi_version":    info.abi_version,
-        "num_inputs":     info.num_inputs,
-        "num_outputs":    info.num_outputs,
+        "num_inputs":     info.input_names.len(),
+        "num_outputs":    info.output_names.len(),
         "num_initializers": info.num_initializers,
         "num_nodes":      info.num_nodes,
-        "input_names":    input_names,
-        "output_names":   output_names,
+        "input_names":    info.input_names,
+        "output_names":   info.output_names,
     })
 }
 
@@ -99,8 +93,8 @@ pub fn format_validate_text(path: &Path, info: &ModelInfo) -> String {
     let mut s = format!("OK: {}\n", path.display());
     s.push_str(&format!(
         "    {i} inputs, {o} outputs, {n} nodes, {init} initializers\n",
-        i  = info.num_inputs,
-        o  = info.num_outputs,
+        i  = info.input_names.len(),
+        o  = info.output_names.len(),
         n  = info.num_nodes,
         init = info.num_initializers,
     ));
@@ -171,31 +165,6 @@ pub fn format_bench_json(r: &BenchReport) -> serde_json::Value {
         "max_ms":       st.max_ms,
         "calls_per_sec": calls_per_sec(st.mean_ms),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Read a `*const c_char` from the FFI into a Rust `String`.
-///
-/// SAFETY: caller guarantees the pointer is a valid C string owned
-/// by the C model (the C side keeps the strings alive for the life
-/// of the model). We copy immediately so the borrow is short.
-unsafe fn read_c_str_ptr(p: *const std::os::raw::c_char) -> String {
-    if p.is_null() { return "<null>".to_string(); }
-    CStr::from_ptr(p).to_string_lossy().into_owned()
-}
-
-/// SAFETY: read a null-terminated string array. Returns an empty
-/// Vec if the pointer itself is null or if num is 0.
-unsafe fn read_c_str_array(ptr: *const *const c_char, num: i32) -> Vec<String> {
-    if ptr.is_null() || num <= 0 {
-        return Vec::new();
-    }
-    (0..num as isize)
-        .map(|i| read_c_str_ptr(*ptr.offset(i)))
-        .collect()
 }
 
 /// Flush stdout. Used by the CLI after every command so a piping

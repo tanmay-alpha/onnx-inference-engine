@@ -12,9 +12,9 @@
 //! time via `CRUCIBLE_LIB_DIR`, see build.rs).
 //!
 //! Exit codes follow the conventional CLI layout:
-//!   0 — success
-//!   1 — user error (bad args, missing file, model parse failure)
-//!   2 — engine error (runtime failure, unsupported operator)
+//!   0 — success (including `--help` / `--version`)
+//!   1 — user error (bad args, missing file, bad input JSON, model parse failure)
+//!   2 — engine error (runtime failure, unsupported operator, internal error)
 //!
 //! Output mode is selected with --json. Without it, the CLI prints
 //! human-readable text on stdout. Errors always go to stderr.
@@ -89,9 +89,8 @@ enum Command {
               value_parser = parse_positive_usize)]
         runs: usize,
 
-        /// Number of un-timed warmup runs.
-        #[arg(long, value_name = "N", default_value_t = 10,
-              value_parser = parse_positive_usize)]
+        /// Number of un-timed warmup runs (0 = none).
+        #[arg(long, value_name = "N", default_value_t = 10)]
         warmup: usize,
 
         /// Emit machine-readable JSON on stdout.
@@ -119,7 +118,15 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // clap's own `exit()` uses status 2 for usage errors, which this CLI
+    // reserves for engine failures; map them to 1 (help/version stay 0).
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { ExitCode::from(1) } else { ExitCode::SUCCESS };
+        }
+    };
     match dispatch(cli) {
         Ok(())  => ExitCode::SUCCESS,
         Err(e)  => {
@@ -130,8 +137,7 @@ fn main() -> ExitCode {
             match e {
                 runner::CrucibleError::InvalidArgument(_)
                 | runner::CrucibleError::Io(_)
-                | runner::CrucibleError::Parse(_)
-                | runner::CrucibleError::Fs(_)               => ExitCode::from(1),
+                | runner::CrucibleError::Parse(_)            => ExitCode::from(1),
                 runner::CrucibleError::Runtime(_)
                 | runner::CrucibleError::Unsupported(_)
                 | runner::CrucibleError::Internal(_)         => ExitCode::from(2),
@@ -168,10 +174,8 @@ fn cmd_run(
 ) -> Result<(), runner::CrucibleError> {
     let model = runner::Model::load(model_path)?;
     let input = runner::Tensor::from_json_file(input_path)?;
-    let outputs = model.run(&[input])?;
-    // The engine's C ABI fills only the model's first output; any
-    // further outputs come back empty, so only the first is printed.
-    let out = outputs.into_iter().next().unwrap_or_else(runner::Tensor::empty);
+    // The engine computes only the model's first output.
+    let out = model.run(&[input])?;
 
     let labels = match labels_path {
         Some(p) => Some(load_labels(p)?),
@@ -215,7 +219,7 @@ fn cmd_run(
             })
         };
         let json_str = serde_json::to_string_pretty(&v)
-            .map_err(|e| runner::CrucibleError::Parse(format!("JSON serialization failed: {e}")))?;
+            .map_err(|e| runner::CrucibleError::Internal(format!("JSON serialization failed: {e}")))?;
         println!("{json_str}");
     } else {
         // Text mode.
@@ -272,6 +276,9 @@ fn cmd_bench(
     Ok(())
 }
 
+/// Latency statistics over the timed samples. Percentiles use the
+/// nearest-rank method: the smallest sample with at least p% of all
+/// samples at or below it.
 fn compute_stats(samples: &[f64]) -> formatter::BenchStats {
     let mut s: Vec<f64> = samples.iter().filter(|v| !v.is_nan()).copied().collect();
     if s.is_empty() {
@@ -279,12 +286,12 @@ fn compute_stats(samples: &[f64]) -> formatter::BenchStats {
     }
     s.sort_by(f64::total_cmp);
     let n = s.len();
-    let pct = |p: f64| s[((n as f64 * p).floor() as usize).min(n - 1)];
+    let pct = |p: usize| s[(n * p).div_ceil(100).max(1) - 1];
     formatter::BenchStats {
         mean_ms:   s.iter().sum::<f64>() / n as f64,
         median_ms: if n.is_multiple_of(2) { (s[n / 2 - 1] + s[n / 2]) / 2.0 } else { s[n / 2] },
-        p95_ms:    pct(0.95),
-        p99_ms:    pct(0.99),
+        p95_ms:    pct(95),
+        p99_ms:    pct(99),
         min_ms:    s[0],
         max_ms:    s[n - 1],
     }
@@ -312,7 +319,7 @@ fn cmd_info(model_path: &Path, json: bool) -> Result<(), runner::CrucibleError> 
     if json {
         let v = formatter::format_model_info_json(&info, model_path);
         let json_str = serde_json::to_string_pretty(&v)
-            .map_err(|e| runner::CrucibleError::Parse(format!("JSON serialization failed: {e}")))?;
+            .map_err(|e| runner::CrucibleError::Internal(format!("JSON serialization failed: {e}")))?;
         println!("{json_str}");
     } else {
         print!("{}", formatter::format_model_info_text(&info, model_path));
@@ -328,7 +335,9 @@ fn cmd_info(model_path: &Path, json: bool) -> Result<(), runner::CrucibleError> 
 /// Load class labels from a file, one label per line. Empty lines
 /// and `# comment` lines are skipped. Whitespace is trimmed.
 fn load_labels(path: &Path) -> Result<Vec<String>, runner::CrucibleError> {
-    let s = std::fs::read_to_string(path)?;
+    let s = std::fs::read_to_string(path).map_err(|e| {
+        runner::CrucibleError::Io(format!("cannot read labels '{}': {e}", path.display()))
+    })?;
     let mut out = Vec::new();
     for line in s.lines() {
         let t = line.trim();
@@ -344,4 +353,36 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
         return Err("value must be at least 1".to_string());
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_stats_nearest_rank() {
+        // 1..=100 ms: p95 is the 95th sample, p99 the 99th (not 96th/100th).
+        let samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        let st = compute_stats(&samples);
+        assert_eq!((st.min_ms, st.max_ms, st.mean_ms, st.median_ms), (1.0, 100.0, 50.5, 50.5));
+        assert_eq!((st.p95_ms, st.p99_ms), (95.0, 99.0));
+
+        // 20 samples: p95 = 19th, p99 = 20th.
+        let st = compute_stats(&(1..=20).map(f64::from).collect::<Vec<_>>());
+        assert_eq!((st.p95_ms, st.p99_ms, st.median_ms), (19.0, 20.0, 10.5));
+
+        let st = compute_stats(&[3.0]);
+        assert_eq!((st.min_ms, st.median_ms, st.p95_ms, st.p99_ms, st.max_ms), (3.0, 3.0, 3.0, 3.0, 3.0));
+        let st = compute_stats(&[2.0, 1.0, 4.0]);
+        assert_eq!((st.median_ms, st.p95_ms), (2.0, 4.0));
+    }
+
+    #[test]
+    fn test_clap_arguments() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("crucible").chain(args.iter().copied()));
+        assert!(parse(&["benchmark", "-m", "m.onnx", "-i", "x.json", "--warmup", "0"]).is_ok());
+        assert!(parse(&["benchmark", "-m", "m.onnx", "-i", "x.json", "--runs", "0"]).is_err());
+        assert!(parse(&["run", "-m", "m.onnx", "-i", "x.json", "--top", "0"]).is_err());
+        assert!(parse(&["info"]).is_err());
+    }
 }
