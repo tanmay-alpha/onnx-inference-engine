@@ -14,7 +14,7 @@ import init, {
 } from "../../public/wasm/crucible_wasm";
 
 let initPromise: Promise<void> | null = null;
-let fraudModelBytes: Uint8Array | null = null;
+let fraudModelPromise: Promise<Uint8Array> | null = null;
 
 export const FRAUD_MODEL_URL = "/models/fraud_detector.onnx";
 
@@ -102,14 +102,20 @@ export async function runWasmInference(
   }
 }
 
-/** Fetches the bundled fraud model once and caches its bytes. */
-export async function getFraudModelBytes(): Promise<Uint8Array> {
-  if (!fraudModelBytes) {
-    const response = await fetch(FRAUD_MODEL_URL);
-    if (!response.ok) throw new Error(`Failed to fetch fraud model: HTTP ${response.status}`);
-    fraudModelBytes = new Uint8Array(await response.arrayBuffer());
+/** Fetches the bundled fraud model once (concurrent callers share the request) and caches its bytes. */
+export function getFraudModelBytes(): Promise<Uint8Array> {
+  if (!fraudModelPromise) {
+    fraudModelPromise = fetch(FRAUD_MODEL_URL)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Failed to fetch fraud model: HTTP ${response.status}`);
+        return new Uint8Array(await response.arrayBuffer());
+      })
+      .catch((e: unknown) => {
+        fraudModelPromise = null;
+        throw asError(e);
+      });
   }
-  return fraudModelBytes;
+  return fraudModelPromise;
 }
 
 export interface FraudDetectionParams {

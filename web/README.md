@@ -14,7 +14,7 @@ React 19 + TanStack Start (Vite 8, Tailwind CSS v4) frontend for Crucible.
 
 The WASM runtime (`public/wasm/`, built from `../wasm` with wasm-pack) is a
 separate pure-Rust interpreter implementing MatMul, Add, Relu, Sigmoid and
-Softmax. The native C++ engine (20 operators) runs only on the server.
+Softmax. The native C++ engine (25 operators) runs only on the server.
 
 When the API is unreachable, pages that need it show a "Backend offline"
 notice (from `GET /health`); WASM features keep working.
@@ -25,11 +25,14 @@ notice (from `GET /health`); WASM features keep working.
 (default `http://localhost:8000`). See `.env.example`.
 
 Protected requests send `Authorization: Bearer <JWT>` from `POST /auth/login`.
+A token past its `exp`, or one the API rejects with 401, is cleared; protected
+pages then redirect to `/login?redirect=<page>&expired=true` and return to the
+page after signing in. Logging out on a protected page also redirects.
 
 ## Development
 
 ```bash
-npm ci                 # install exact lockfile versions
+npm ci                 # install exact lockfile versions (npm + package-lock.json only)
 npm run dev            # Vite dev server on :5173
 npm run type-check     # tsc
 npm run lint           # eslint (+ prettier)

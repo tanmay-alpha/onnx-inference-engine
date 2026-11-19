@@ -1,8 +1,9 @@
-import { Link, useRouterState } from "@tanstack/react-router";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Github, Linkedin, Menu, X, LogOut, LogIn } from "lucide-react";
-import { useEffect, useState } from "react";
-import { logout, getToken } from "../../lib/api";
+import { useState } from "react";
+import { logout, getUserEmail } from "../../lib/api";
+import { useIsLoggedIn } from "../../lib/use-backend-health";
 
 const GITHUB_URL = "https://github.com/tanmay-alpha/onnx-inference-engine";
 const LINKEDIN_URL = "https://www.linkedin.com/in/tanmaymangal/";
@@ -35,21 +36,18 @@ function LogoMark() {
 }
 
 export function CrucibleLayout({ children }: { children: ReactNode }) {
+  const router = useRouter();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [menuOpen, setMenuOpen] = useState(false);
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [userEmail, setUserEmail] = useState("");
+  // null until mounted, so server render and hydration agree; follows login/logout/expiry.
+  const isLoggedIn = useIsLoggedIn() === true;
+  const userEmail = isLoggedIn ? getUserEmail() : "";
 
-  // Read auth state after mount so server render and hydration agree.
-  useEffect(() => {
-    setIsLoggedIn(!!getToken());
-    setUserEmail(localStorage.getItem("crucible_user") || "");
-  }, []);
   const handleLogout = () => {
     logout();
-    setIsLoggedIn(false);
-    setUserEmail("");
     setMenuOpen(false);
+    // Re-run route guards so a protected page redirects instead of staying rendered.
+    void router.invalidate();
   };
 
   const visibleNav = NAV_ITEMS.filter((n) => !n.auth || isLoggedIn);
@@ -106,6 +104,7 @@ export function CrucibleLayout({ children }: { children: ReactNode }) {
             <button
               className="c-mobile-toggle"
               aria-label="Toggle navigation"
+              aria-expanded={menuOpen}
               onClick={() => setMenuOpen(!menuOpen)}
             >
               {menuOpen ? <X size={22} /> : <Menu size={22} />}

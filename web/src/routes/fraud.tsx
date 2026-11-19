@@ -206,8 +206,11 @@ function FraudPage() {
 
             <div style={{ display: "grid", gap: 14 }}>
               <div>
-                <label className="c-label">Transaction type</label>
+                <label className="c-label" htmlFor="tx-type">
+                  Transaction type
+                </label>
                 <select
+                  id="tx-type"
                   className="c-select"
                   value={tx.type}
                   onChange={(e) => update("type", e.target.value as TxType)}
@@ -218,8 +221,11 @@ function FraudPage() {
                 </select>
               </div>
               <div>
-                <label className="c-label">Amount (₹)</label>
+                <label className="c-label" htmlFor="tx-amount">
+                  Amount (₹)
+                </label>
                 <input
+                  id="tx-amount"
                   className="c-input"
                   type="number"
                   min="0"
@@ -231,8 +237,11 @@ function FraudPage() {
               </div>
               <div className="c-field-row">
                 <div>
-                  <label className="c-label">Origin balance before</label>
+                  <label className="c-label" htmlFor="tx-orig-before">
+                    Origin balance before
+                  </label>
                   <input
+                    id="tx-orig-before"
                     className="c-input"
                     type="number"
                     min="0"
@@ -243,8 +252,11 @@ function FraudPage() {
                   />
                 </div>
                 <div>
-                  <label className="c-label">Origin balance after</label>
+                  <label className="c-label" htmlFor="tx-orig-after">
+                    Origin balance after
+                  </label>
                   <input
+                    id="tx-orig-after"
                     className="c-input"
                     type="number"
                     min="0"
@@ -257,8 +269,11 @@ function FraudPage() {
               </div>
               <div className="c-field-row">
                 <div>
-                  <label className="c-label">Destination balance before</label>
+                  <label className="c-label" htmlFor="tx-dest-before">
+                    Destination balance before
+                  </label>
                   <input
+                    id="tx-dest-before"
                     className="c-input"
                     type="number"
                     min="0"
@@ -269,8 +284,11 @@ function FraudPage() {
                   />
                 </div>
                 <div>
-                  <label className="c-label">Destination balance after</label>
+                  <label className="c-label" htmlFor="tx-dest-after">
+                    Destination balance after
+                  </label>
                   <input
+                    id="tx-dest-after"
                     className="c-input"
                     type="number"
                     min="0"

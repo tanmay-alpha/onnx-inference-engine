@@ -8,7 +8,8 @@ import {
   Scripts,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import { SESSION_EXPIRED_EVENT } from "../lib/api";
 
 import appCss from "../styles.css?url";
 import crucibleCss from "../styles/crucible.css?url";
@@ -79,7 +80,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       {
         name: "description",
         content:
-          "A from-scratch ONNX runtime: C++17 core (20 operators) with a hand-written protobuf decoder, served over FastAPI, plus a small separate Rust runtime compiled to WebAssembly for in-browser fraud scoring.",
+          "A from-scratch ONNX runtime: C++17 core (25 operators) with a hand-written protobuf decoder, served over FastAPI, plus a small separate Rust runtime compiled to WebAssembly for in-browser fraud scoring.",
       },
       { name: "author", content: "Crucible" },
       { property: "og:title", content: "Crucible — a from-scratch ONNX inference engine" },
@@ -127,6 +128,18 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  const router = useRouter();
+
+  // A rejected/expired JWT re-runs the current route's guards: protected pages
+  // (beforeLoad: requireAuth) redirect to /login; public pages stay put.
+  // While a navigation is pending its own beforeLoad already handles it.
+  useEffect(() => {
+    const onExpired = () => {
+      if (router.state.status === "idle") void router.invalidate();
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [router]);
 
   return (
     <QueryClientProvider client={queryClient}>

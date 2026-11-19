@@ -9,7 +9,7 @@ export const Route = createFileRoute("/docs")({
       {
         name: "description",
         content:
-          "The 20 ONNX operators implemented by the Crucible native engine, the 5 implemented by the WASM runtime, and how to call each interface.",
+          "The 25 ONNX operators implemented by the Crucible native engine, the 5 implemented by the WASM runtime, and how to call each interface.",
       },
       { property: "og:title", content: "Crucible Operator Reference" },
       {
@@ -62,6 +62,21 @@ const CATEGORIES: Category[] = [
         notes: "Numpy-style multidirectional broadcasting (both engines).",
         wasm: true,
       },
+      {
+        name: "Sub",
+        signature: "Sub(A, B) → A − B",
+        notes: "Same broadcasting kernel as Add, including scalars and 0-sized dimensions.",
+      },
+      {
+        name: "Mul",
+        signature: "Mul(A, B) → A · B",
+        notes: "Same broadcasting kernel as Add.",
+      },
+      {
+        name: "Div",
+        signature: "Div(A, B) → A / B",
+        notes: "Same broadcasting kernel as Add; IEEE float division (x / 0 gives ±inf or NaN).",
+      },
     ],
   },
   {
@@ -101,6 +116,13 @@ const CATEGORIES: Category[] = [
           "Opset ≥ 13 normalises one axis (default −1); opset < 13 uses the legacy 2-D coercion (default axis 1). Same semantics in the WASM runtime.",
         attrs: [{ name: "axis", note: "any valid axis" }],
         wasm: true,
+      },
+      {
+        name: "Clip",
+        signature: "Clip(X, min?, max?) → min(max(X, min), max)",
+        notes:
+          "Opset < 11: float attributes min/max. Opset ≥ 11: optional scalar inputs (initializer or runtime tensor); absent bounds are ±FLT_MAX, as in ONNX Runtime.",
+        attrs: [{ name: "min, max", note: "scalars only; other shapes are rejected" }],
       },
     ],
   },
@@ -182,6 +204,12 @@ const CATEGORIES: Category[] = [
         signature: "Concat(X1, …, Xn) → Y",
         notes: "All inputs share rank and every dim except axis.",
         attrs: [{ name: "axis", note: "required" }],
+      },
+      {
+        name: "Transpose",
+        signature: "Transpose(X) → Y[d[perm[0]], …, d[perm[n−1]]]",
+        notes: "Any rank.",
+        attrs: [{ name: "perm", note: "a permutation of 0…rank−1; default reverses the dims" }],
       },
       {
         name: "Identity",

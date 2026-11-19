@@ -34,18 +34,27 @@ export interface OnnxModelMeta {
   opsUsed: string[];
 }
 
+/** TensorProto.DataType names (onnx.proto). */
 export const ELEM_TYPE_NAMES: Record<number, string> = {
   1: "float32",
   2: "uint8",
   3: "int8",
+  4: "uint16",
   5: "int16",
   6: "int32",
   7: "int64",
+  8: "string",
   9: "bool",
   10: "float16",
   11: "float64",
+  12: "uint32",
+  13: "uint64",
+  14: "complex64",
+  15: "complex128",
   16: "bfloat16",
 };
+
+const utf8 = new TextDecoder();
 
 class Reader {
   pos: number;
@@ -86,12 +95,13 @@ class Reader {
     else if (wire === 2) this.bytes();
     else if (wire === 5) this.pos += 4;
     else throw new Error(`Unsupported protobuf wire type ${wire}`);
+    if (this.pos > this.end) throw new Error("Truncated field in ONNX file");
   }
   sub([s, e]: [number, number]) {
     return new Reader(this.buf, s, e);
   }
   str([s, e]: [number, number]) {
-    return new TextDecoder().decode(this.buf.subarray(s, e));
+    return utf8.decode(this.buf.subarray(s, e));
   }
   /** Iterate over fields: callback gets (fieldNumber, wireType). Callback must consume the value. */
   each(fn: (field: number, wire: number) => boolean | void) {

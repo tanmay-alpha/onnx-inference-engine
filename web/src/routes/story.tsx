@@ -92,9 +92,9 @@ function StoryPage() {
           Two runtimes, honestly scoped.
         </h3>
         <p style={{ fontSize: 16, lineHeight: 1.7, color: "var(--ink-default)", marginTop: 8 }}>
-          The C++ core uses Eigen for its matrix products and im2col convolutions and implements 20
+          The C++ core uses Eigen for its matrix products and im2col convolutions and implements 25
           ONNX operators — enough for ResNet18 and MobileNetV2. Its outputs are checked against ONNX
-          Runtime in a 70-case parity suite. It is not faster than ONNX Runtime: single-threaded it
+          Runtime in a 133-case parity suite. It is not faster than ONNX Runtime: single-threaded it
           is several times slower on those CNNs, and the benchmark page shows the measured gap. The
           browser runtime is a separate, much smaller Rust interpreter with 5 operators (MatMul,
           Add, Relu, Sigmoid, Softmax): it runs the fraud model, not CNNs, and rejects anything else
@@ -127,7 +127,7 @@ function StoryPage() {
                 className="mono"
                 style={{ fontSize: 22, color: "var(--ink)", letterSpacing: "-.02em" }}
               >
-                20 / 5
+                25 / 5
               </div>
               <div className="c-metric-sub">operators: native C++ / WASM</div>
             </div>
@@ -136,7 +136,7 @@ function StoryPage() {
                 className="mono"
                 style={{ fontSize: 22, color: "var(--ink)", letterSpacing: "-.02em" }}
               >
-                70
+                133
               </div>
               <div className="c-metric-sub">parity cases vs ONNX Runtime</div>
             </div>

@@ -6,6 +6,10 @@
 // BackendOfflineError so pages can show an explicit "backend offline" state
 // instead of breaking. Nothing here fabricates data: when the server cannot
 // answer, callers get an error, not a fallback.
+//
+// A stored token that has expired, or that the API rejects with 401, is
+// cleared and SESSION_EXPIRED_EVENT is dispatched; the root route sends
+// guarded pages to /login.
 // =====================================================================
 
 export const API_BASE: string = (
@@ -29,42 +33,74 @@ export class ApiError extends Error {
   }
 }
 
-// ---- Token storage helpers ----
-export function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("crucible_token");
-}
+// ---- Session (JWT + email in localStorage) ----
 
-export function setToken(token: string | null): void {
-  if (typeof window === "undefined") return;
-  if (token) {
-    localStorage.setItem("crucible_token", token);
-  } else {
-    localStorage.removeItem("crucible_token");
+const TOKEN_KEY = "crucible_token";
+const USER_KEY = "crucible_user";
+
+/** Dispatched on `window` whenever the stored session changes (login, logout, expiry). */
+export const AUTH_CHANGE_EVENT = "crucible:auth-change";
+/** Dispatched on `window` when the stored token expired or the API rejected it (401). */
+export const SESSION_EXPIRED_EVENT = "crucible:session-expired";
+
+/** True when the JWT's `exp` claim has passed, or the token is not a decodable JWT. */
+function tokenExpired(token: string): boolean {
+  try {
+    const b64 = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload: unknown = JSON.parse(atob(b64));
+    if (!payload || typeof payload !== "object") return true;
+    if (!("exp" in payload)) return false;
+    return typeof payload.exp === "number" && payload.exp * 1000 <= Date.now();
+  } catch {
+    return true;
   }
 }
 
-export function setUserEmail(email: string | null): void {
-  if (typeof window === "undefined") return;
-  if (email) {
-    localStorage.setItem("crucible_user", email);
-  } else {
-    localStorage.removeItem("crucible_user");
-  }
-}
+/** Set when the session ended by expiry/401 (not by logout) until the next login. */
+let sessionExpired = false;
 
-/** Auth headers for protected endpoints (JWT as a Bearer token). */
-export function getAuthHeaders(json = true): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (json) headers["Content-Type"] = "application/json";
-  const token = getToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
+function storeSession(token: string, email: string): void {
+  sessionExpired = false;
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, email);
+  window.dispatchEvent(new Event(AUTH_CHANGE_EVENT));
 }
 
 export function logout(): void {
-  setToken(null);
-  setUserEmail(null);
+  if (typeof window === "undefined") return;
+  sessionExpired = false;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+  window.dispatchEvent(new Event(AUTH_CHANGE_EVENT));
+}
+
+/** Clears the stored session because the token expired or the API rejected it. */
+function expireSession(): void {
+  logout();
+  sessionExpired = true;
+  window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+}
+
+/**
+ * Stored session state. A token past its `exp` is cleared here; "expired"
+ * persists (expiry or API 401) until the next login or logout.
+ */
+export function sessionStatus(): "valid" | "expired" | "none" {
+  if (typeof window === "undefined") return "none";
+  const token = localStorage.getItem(TOKEN_KEY);
+  if (token && tokenExpired(token)) expireSession();
+  else if (token) return "valid";
+  return sessionExpired ? "expired" : "none";
+}
+
+/** The stored JWT, or null when logged out or expired. */
+export function getToken(): string | null {
+  return sessionStatus() === "valid" ? localStorage.getItem(TOKEN_KEY) : null;
+}
+
+export function getUserEmail(): string {
+  if (typeof window === "undefined") return "";
+  return localStorage.getItem(USER_KEY) || "";
 }
 
 function errorDetail(body: unknown, fallback: string): string {
@@ -84,20 +120,62 @@ function errorDetail(body: unknown, fallback: string): string {
   return fallback;
 }
 
+interface ApiRequest {
+  method?: "GET" | "POST" | "DELETE";
+  /** JSON request body. */
+  json?: unknown;
+  /** Multipart request body. */
+  form?: FormData;
+  /**
+   * Send the stored JWT. Without a valid token the request is not made; a 401
+   * from the API clears the session (see expireSession).
+   */
+  auth?: boolean;
+  /** Explicit bearer token (used right after login, before it is stored). */
+  token?: string;
+}
+
 /** fetch() against the API. Throws BackendOfflineError / ApiError; returns parsed JSON. */
-async function apiFetch<T>(path: string, init: RequestInit, fallbackError: string): Promise<T> {
+async function apiFetch<T>(path: string, fallbackError: string, req: ApiRequest = {}): Promise<T> {
+  const headers: Record<string, string> = {};
+  let body: BodyInit | undefined;
+  if (req.json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(req.json);
+  } else if (req.form) {
+    body = req.form;
+  }
+  let token = req.token;
+  if (req.auth) {
+    token = getToken() ?? undefined;
+    if (!token) {
+      throw new ApiError(
+        sessionStatus() === "expired"
+          ? "Session expired — please log in again."
+          : "Not logged in — please log in.",
+        401,
+      );
+    }
+  }
+  if (token) headers.Authorization = `Bearer ${token}`;
+
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}${path}`, init);
+    res = await fetch(`${API_BASE}${path}`, { method: req.method ?? "GET", headers, body });
   } catch {
     throw new BackendOfflineError();
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    if (res.status === 401) {
-      throw new ApiError(errorDetail(body, "Not authenticated — please log in."), 401);
+    const detail = await res.json().catch(() => null);
+    if (res.status === 401 && req.auth) {
+      // Parallel requests may all fail; only the one whose token is still stored ends the session.
+      if (localStorage.getItem(TOKEN_KEY) === token) expireSession();
+      throw new ApiError(
+        `Session expired or invalid (${errorDetail(detail, "HTTP 401")}) — please log in again.`,
+        401,
+      );
     }
-    throw new ApiError(`${errorDetail(body, fallbackError)} (HTTP ${res.status})`, res.status);
+    throw new ApiError(`${errorDetail(detail, fallbackError)} (HTTP ${res.status})`, res.status);
   }
   return (await res.json()) as T;
 }
@@ -189,12 +267,6 @@ export interface AuthUser {
   created_at: string;
 }
 
-export interface AuthToken {
-  access_token: string;
-  token_type: string;
-  user: AuthUser;
-}
-
 export interface FraudHistoryRecord {
   id: string;
   tx_type: string;
@@ -244,7 +316,7 @@ export interface ModelUsage {
 
 /** GET /health. Throws BackendOfflineError when the API is unreachable. */
 export async function getHealth(): Promise<HealthInfo> {
-  return apiFetch<HealthInfo>("/health", {}, "Health check failed");
+  return apiFetch<HealthInfo>("/health", "Health check failed");
 }
 
 // ---- Auth ----
@@ -254,98 +326,65 @@ export async function register(
   password: string,
   fullName: string,
 ): Promise<AuthUser> {
-  return apiFetch<AuthUser>(
-    "/auth/register",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password, full_name: fullName }),
-    },
-    "Registration failed",
-  );
+  return apiFetch<AuthUser>("/auth/register", "Registration failed", {
+    method: "POST",
+    json: { email, password, full_name: fullName },
+  });
 }
 
-export async function login(email: string, password: string): Promise<AuthToken> {
-  const data = await apiFetch<{ access_token: string; token_type: string }>(
-    "/auth/login",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
-    },
-    "Invalid email or password",
-  );
-  setToken(data.access_token);
-  let user: AuthUser | null = null;
-  try {
-    user = await apiFetch<AuthUser>("/auth/me", { headers: getAuthHeaders(false) }, "");
-  } catch {
-    /* non-fatal: the UI falls back to the typed email */
-  }
-  setUserEmail(user?.email ?? email);
-  return {
-    access_token: data.access_token,
-    token_type: data.token_type,
-    user: user || { id: "", email, full_name: null, is_active: true, created_at: "" },
-  };
-}
-
-export async function getCurrentUser(): Promise<AuthUser | null> {
-  if (!getToken()) return null;
-  try {
-    return await apiFetch<AuthUser>("/auth/me", { headers: getAuthHeaders(false) }, "");
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) logout();
-    return null;
-  }
+/** POST /auth/login, then stores the JWT and the account email (from GET /auth/me). */
+export async function login(email: string, password: string): Promise<void> {
+  const { access_token } = await apiFetch<{ access_token: string }>("/auth/login", "Login failed", {
+    method: "POST",
+    json: { email, password },
+  });
+  const user = await apiFetch<AuthUser>("/auth/me", "Could not load your account", {
+    token: access_token,
+  });
+  storeSession(access_token, user.email);
 }
 
 // ---- API keys ----
 
 export async function createApiKey(name: string, expiresInDays?: number): Promise<ApiKeyCreated> {
-  return apiFetch<ApiKeyCreated>(
-    "/auth/api-key",
-    {
-      method: "POST",
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ name, expires_in_days: expiresInDays ?? null }),
-    },
-    "Failed to create API key",
-  );
+  return apiFetch<ApiKeyCreated>("/auth/api-key", "Failed to create API key", {
+    method: "POST",
+    json: { name, expires_in_days: expiresInDays ?? null },
+    auth: true,
+  });
 }
 
 export async function listApiKeys(): Promise<ApiKeyInfo[]> {
-  return apiFetch<ApiKeyInfo[]>(
-    "/auth/api-keys",
-    { headers: getAuthHeaders(false) },
-    "Failed to list API keys",
-  );
+  return apiFetch<ApiKeyInfo[]>("/auth/api-keys", "Failed to list API keys", { auth: true });
 }
 
 export async function revokeApiKey(keyId: string): Promise<void> {
   await apiFetch<unknown>(
     `/auth/api-key/${encodeURIComponent(keyId)}`,
-    { method: "DELETE", headers: getAuthHeaders(false) },
     "Failed to revoke API key",
+    {
+      method: "DELETE",
+      auth: true,
+    },
   );
 }
 
 // ---- Models ----
 
 export async function fetchModels(): Promise<RegisteredModel[]> {
-  const data = await apiFetch<{ models: RegisteredModel[] }>(
-    "/models",
-    { headers: getAuthHeaders(false) },
-    "Failed to list models",
-  );
+  const data = await apiFetch<{ models: RegisteredModel[] }>("/models", "Failed to list models", {
+    auth: true,
+  });
   return data.models;
 }
 
 export async function getModel(modelId: string): Promise<RegisteredModel> {
   return apiFetch<RegisteredModel>(
     `/models/${encodeURIComponent(modelId)}`,
-    { headers: getAuthHeaders(false) },
     "Failed to load model",
+    {
+      auth: true,
+    },
   );
 }
 
@@ -353,19 +392,18 @@ export async function getModel(modelId: string): Promise<RegisteredModel> {
 export async function uploadModel(file: File | Blob, fileName: string): Promise<ConvertResult> {
   const form = new FormData();
   form.append("model_file", file, fileName);
-  return apiFetch<ConvertResult>(
-    "/convert",
-    { method: "POST", headers: getAuthHeaders(false), body: form },
-    "Model upload failed",
-  );
+  return apiFetch<ConvertResult>("/convert", "Model upload failed", {
+    method: "POST",
+    form,
+    auth: true,
+  });
 }
 
 export async function deleteModel(modelId: string): Promise<void> {
-  await apiFetch<unknown>(
-    `/models/${encodeURIComponent(modelId)}`,
-    { method: "DELETE", headers: getAuthHeaders(false) },
-    "Delete failed",
-  );
+  await apiFetch<unknown>(`/models/${encodeURIComponent(modelId)}`, "Delete failed", {
+    method: "DELETE",
+    auth: true,
+  });
 }
 
 // ---- Inference ----
@@ -375,23 +413,19 @@ export async function runInference(
   inputData: number[],
   inputShape: number[],
 ): Promise<InferResult> {
-  return apiFetch<InferResult>(
-    "/infer",
-    {
-      method: "POST",
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ model_id: modelId, input: inputData, input_shape: inputShape }),
-    },
-    "Inference failed",
-  );
+  return apiFetch<InferResult>("/infer", "Inference failed", {
+    method: "POST",
+    json: { model_id: modelId, input: inputData, input_shape: inputShape },
+    auth: true,
+  });
 }
 
 /** GET /inference/logs — the caller's own inference history (engine latency per call). */
 export async function getInferenceLogs(limit = 200): Promise<InferenceLog[]> {
   const data = await apiFetch<{ logs: InferenceLog[] }>(
     `/inference/logs?limit=${limit}`,
-    { headers: getAuthHeaders(false) },
     "Failed to load inference logs",
+    { auth: true },
   );
   return data.logs;
 }
@@ -410,18 +444,18 @@ export async function logFraudDetection(data: {
   execution_mode?: string;
   latency_ms?: number;
 }): Promise<FraudHistoryRecord> {
-  return apiFetch<FraudHistoryRecord>(
-    "/fraud/log",
-    { method: "POST", headers: getAuthHeaders(), body: JSON.stringify(data) },
-    "Failed to log fraud check",
-  );
+  return apiFetch<FraudHistoryRecord>("/fraud/log", "Failed to log fraud check", {
+    method: "POST",
+    json: data,
+    auth: true,
+  });
 }
 
 export async function getFraudHistory(): Promise<FraudHistoryRecord[]> {
   const data = await apiFetch<{ history: FraudHistoryRecord[] }>(
     "/fraud/history",
-    { headers: getAuthHeaders(false) },
     "Failed to load fraud history",
+    { auth: true },
   );
   return data.history;
 }
@@ -431,24 +465,26 @@ export async function getFraudHistory(): Promise<FraudHistoryRecord[]> {
 export async function getInferenceAnalytics(days: number): Promise<InferenceAnalytics> {
   return apiFetch<InferenceAnalytics>(
     `/analytics/inference?days=${days}`,
-    { headers: getAuthHeaders(false) },
     "Failed to load inference analytics",
+    { auth: true },
   );
 }
 
 export async function getFraudAnalytics(days: number): Promise<FraudAnalytics> {
   return apiFetch<FraudAnalytics>(
     `/analytics/fraud?days=${days}`,
-    { headers: getAuthHeaders(false) },
     "Failed to load fraud analytics",
+    {
+      auth: true,
+    },
   );
 }
 
 export async function getModelUsage(): Promise<ModelUsage[]> {
   const data = await apiFetch<{ models: ModelUsage[] }>(
     "/analytics/models",
-    { headers: getAuthHeaders(false) },
     "Failed to load model usage",
+    { auth: true },
   );
   return data.models;
 }

@@ -253,7 +253,7 @@ function ModelsPage() {
               No models uploaded yet
             </h3>
             <p className="c-muted" style={{ maxWidth: 420, margin: "0 auto 20px" }}>
-              Upload an ONNX file (float32 inputs, ops from the native engine's 20-operator set) to
+              Upload an ONNX file (float32 inputs, ops from the native engine's 25-operator set) to
               run it on the server. Models are private to your account.
             </p>
             <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>

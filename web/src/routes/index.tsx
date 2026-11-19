@@ -195,7 +195,7 @@ function Home() {
               Fraud checks that run <em>in the browser</em>.
             </h1>
             <p className="c-hero-lede">
-              Crucible is a hand-written ONNX inference engine: a C++17 core (20 operators, runs
+              Crucible is a hand-written ONNX inference engine: a C++17 core (25 operators, runs
               ResNet18 and MobileNetV2) behind a FastAPI server, plus a small separate Rust runtime
               compiled to WebAssembly that scores this fraud model inside your tab.
             </p>
@@ -227,9 +227,9 @@ function Home() {
           className="c-proof-strip"
         >
           {[
-            { v: "20", k: "ONNX ops · native C++" },
+            { v: "25", k: "ONNX ops · native C++" },
             { v: "5", k: "ONNX ops · WASM runtime" },
-            { v: "70", k: "parity cases vs ONNX Runtime" },
+            { v: "133", k: "parity cases vs ONNX Runtime" },
             { v: "0 bytes", k: "sent during WASM scoring" },
           ].map((m, i) => (
             <div

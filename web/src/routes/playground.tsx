@@ -128,11 +128,15 @@ function PlaygroundPage() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Bumped on every model load: only the latest load may update state (a slow
+  // default-model fetch or WASM inspection must not overwrite a newer file).
+  const loadSeq = useRef(0);
 
   const declaredInput = meta?.inputs[0] ?? null;
 
   /** Parse bytes, inspect with the WASM runtime, and reset the input to the declared shape. */
   const loadModel = useCallback(async (name: string, bytes: Uint8Array) => {
+    const id = ++loadSeq.current;
     setModelName(name);
     setOutcomes([]);
     setLoadError(null);
@@ -154,20 +158,26 @@ function PlaygroundPage() {
     setSampleMode("zeros");
     setValues(Array.from({ length: s.reduce((a, b) => a * b, 1) }, () => "0").join(", "));
     try {
-      setWasmInfo(await getWasmModelInfo(bytes));
+      const info = await getWasmModelInfo(bytes);
+      if (id === loadSeq.current) setWasmInfo(info);
     } catch (e) {
-      setWasmInfoError(e instanceof Error ? e.message : String(e));
+      if (id === loadSeq.current) setWasmInfoError(e instanceof Error ? e.message : String(e));
     }
   }, []);
 
-  // Default model: the real fraud model shipped with the site.
+  // Default model: the real fraud model shipped with the site (unless a file was loaded first).
   useEffect(() => {
+    const id = loadSeq.current;
     getFraudModelBytes().then(
-      (bytes) => loadModel("fraud_detector.onnx", bytes),
-      (e: unknown) =>
+      (bytes) => {
+        if (id === loadSeq.current) void loadModel("fraud_detector.onnx", bytes);
+      },
+      (e: unknown) => {
+        if (id !== loadSeq.current) return;
         setLoadError(
           `Could not load ${FRAUD_MODEL_URL}: ${e instanceof Error ? e.message : String(e)}`,
-        ),
+        );
+      },
     );
   }, [loadModel]);
 
@@ -195,8 +205,10 @@ function PlaygroundPage() {
       setSelectedServerModel(null);
       return;
     }
+    let stale = false;
     getModel(selectedModelId).then(
       (m) => {
+        if (stale) return;
         setSelectedServerModel(m);
         // Server-only runs use the selected model's declared input shape.
         if (mode === "server" && m.inputs[0]) {
@@ -207,10 +219,14 @@ function PlaygroundPage() {
         }
       },
       (e: unknown) => {
+        if (stale) return;
         setSelectedServerModel(null);
         setServerError(e instanceof Error ? e.message : String(e));
       },
     );
+    return () => {
+      stale = true;
+    };
     // Re-run only when the selection changes, not when the mode toggles.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedModelId, serverReady]);
@@ -480,8 +496,14 @@ function PlaygroundPage() {
             <h3 className="c-h3">Inference Console</h3>
 
             <div style={{ marginTop: 12 }}>
-              <label className="c-label">Backend</label>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <span className="c-label" id="backend-label">
+                Backend
+              </span>
+              <div
+                role="group"
+                aria-labelledby="backend-label"
+                style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
+              >
                 {(
                   [
                     { value: "wasm", label: BACKEND_LABEL.wasm, icon: <Cpu size={13} /> },
@@ -503,6 +525,7 @@ function PlaygroundPage() {
                       borderColor: mode === m.value ? "var(--trace)" : undefined,
                     }}
                     onClick={() => setMode(m.value)}
+                    aria-pressed={mode === m.value}
                   >
                     {m.icon}
                     {m.label}
@@ -515,7 +538,11 @@ function PlaygroundPage() {
               <div className="c-card-dashed" style={{ marginTop: 12, padding: 14, fontSize: 13 }}>
                 <LogIn size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
                 Server inference requires an account.{" "}
-                <Link to="/login" style={{ color: "var(--trace)", fontWeight: 600 }}>
+                <Link
+                  to="/login"
+                  search={{ redirect: "/playground" }}
+                  style={{ color: "var(--trace)", fontWeight: 600 }}
+                >
                   Log in
                 </Link>{" "}
                 or{" "}
@@ -528,8 +555,11 @@ function PlaygroundPage() {
 
             {needsServer && serverReady && (
               <div style={{ marginTop: 12 }}>
-                <label className="c-label">Server model</label>
+                <label className="c-label" htmlFor="server-model">
+                  Server model
+                </label>
                 <select
+                  id="server-model"
                   className="c-select"
                   value={selectedModelId}
                   onChange={(e) => setSelectedModelId(e.target.value)}
@@ -633,7 +663,7 @@ function PlaygroundPage() {
             )}
 
             <div style={{ marginTop: 18 }}>
-              <label className="c-label">
+              <span className="c-label" id="shape-label">
                 Input shape
                 {declaredInput && (
                   <span className="c-muted" style={{ fontWeight: 400, textTransform: "none" }}>
@@ -642,8 +672,12 @@ function PlaygroundPage() {
                     {fmtShape(declaredInput.shape)}
                   </span>
                 )}
-              </label>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              </span>
+              <div
+                role="group"
+                aria-labelledby="shape-label"
+                style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+              >
                 <span className="mono" style={{ color: "var(--ink-muted)" }}>
                   [
                 </span>
@@ -654,6 +688,7 @@ function PlaygroundPage() {
                     type="number"
                     min={1}
                     value={d}
+                    aria-label={`Dimension ${i}`}
                     onChange={(e) => updateShape(i, e.target.value)}
                     style={{ width: 72, textAlign: "center" }}
                   />
@@ -693,7 +728,9 @@ function PlaygroundPage() {
             </div>
 
             <div style={{ marginTop: 14 }}>
-              <label className="c-label">Input values</label>
+              <label className="c-label" htmlFor="input-values">
+                Input values
+              </label>
               <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
                 {(["zeros", "random", "custom"] as SampleMode[]).map((s) => (
                   <button
@@ -707,12 +744,14 @@ function PlaygroundPage() {
                       borderColor: sampleMode === s ? "var(--trace)" : undefined,
                     }}
                     onClick={() => applySample(s)}
+                    aria-pressed={sampleMode === s}
                   >
                     {s}
                   </button>
                 ))}
               </div>
               <textarea
+                id="input-values"
                 className="c-textarea"
                 value={values}
                 onChange={(e) => {

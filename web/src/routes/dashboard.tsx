@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import {
   TrendingUp,
   Activity,
@@ -124,8 +124,11 @@ function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [period, setPeriod] = useState(7);
   const [refreshing, setRefreshing] = useState(false);
+  // Only the latest load may set state (switching periods quickly must not show stale data).
+  const loadSeq = useRef(0);
 
   const loadData = useCallback(async (days: number) => {
+    const id = ++loadSeq.current;
     setLoading(true);
     setLoadError(null);
     try {
@@ -136,12 +139,14 @@ function DashboardPage() {
         getInferenceLogs(200),
         getFraudHistory(),
       ]);
+      if (id !== loadSeq.current) return;
       setInference(inf.data);
       setFraud(fr.data);
       setModels(usage);
       setLogs(recentLogs);
       setFraudHistory(history);
     } catch (e) {
+      if (id !== loadSeq.current) return;
       setLoadError(e instanceof Error ? e.message : String(e));
       setInference([]);
       setFraud([]);
@@ -149,7 +154,7 @@ function DashboardPage() {
       setLogs([]);
       setFraudHistory([]);
     } finally {
-      setLoading(false);
+      if (id === loadSeq.current) setLoading(false);
     }
   }, []);
 

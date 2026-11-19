@@ -26,9 +26,9 @@ export const ROADMAP: RoadmapItem[] = [
   },
   {
     status: "shipped",
-    title: "20-operator native engine, checked against ONNX Runtime",
+    title: "25-operator native engine, checked against ONNX Runtime",
     detail:
-      "Conv, pooling, BatchNormalization, Gemm and activations — enough for ResNet18 and MobileNetV2 — with a 70-case parity suite against ONNX Runtime.",
+      "Conv, pooling, BatchNormalization, Gemm, broadcasting arithmetic, Clip, Transpose and activations — enough for ResNet18 and MobileNetV2 — with a 133-case parity suite against ONNX Runtime.",
   },
   {
     status: "shipped",

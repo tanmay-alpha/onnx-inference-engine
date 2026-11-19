@@ -22,10 +22,10 @@ type LoginForm = z.infer<typeof loginSchema>;
 
 function LoginPage() {
   const navigate = useNavigate();
+  const { redirect, expired } = Route.useSearch();
   const health = useBackendHealth();
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
 
   const {
     register,
@@ -36,16 +36,16 @@ function LoginPage() {
   });
 
   const onSubmit = async (data: LoginForm) => {
-    setLoading(true);
     setError(null);
     try {
       await login(data.email, data.password);
-      navigate({ to: "/dashboard" });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed. Please try again.");
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : String(err));
+      return;
     }
+    // Follow only same-origin paths (no open redirect via ?redirect=).
+    const target = redirect && /^\/(?![/\\])/.test(redirect) ? redirect : "/dashboard";
+    await navigate({ href: target });
   };
 
   return (
@@ -66,6 +66,12 @@ function LoginPage() {
           </CardHeader>
           <CardContent>
             <form onSubmit={handleSubmit(onSubmit)} className="c-auth-form">
+              {expired && !error && (
+                <div className="c-auth-error" role="status">
+                  <AlertCircle size={15} />
+                  <span>Your session expired. Sign in again to continue.</span>
+                </div>
+              )}
               {error && (
                 <div className="c-auth-error" role="alert">
                   <AlertCircle size={15} />
@@ -81,9 +87,15 @@ function LoginPage() {
                   placeholder="you@example.com"
                   autoComplete="email"
                   {...register("email")}
+                  aria-invalid={!!errors.email}
+                  aria-describedby={errors.email ? "email-error" : undefined}
                   className={errors.email ? "c-input-error" : ""}
                 />
-                {errors.email && <span className="c-field-error">{errors.email.message}</span>}
+                {errors.email && (
+                  <span id="email-error" className="c-field-error">
+                    {errors.email.message}
+                  </span>
+                )}
               </div>
 
               <div className="c-auth-field">
@@ -95,6 +107,8 @@ function LoginPage() {
                     placeholder="Enter your password"
                     autoComplete="current-password"
                     {...register("password")}
+                    aria-invalid={!!errors.password}
+                    aria-describedby={errors.password ? "password-error" : undefined}
                     className={errors.password ? "c-input-error" : ""}
                   />
                   <button
@@ -107,12 +121,14 @@ function LoginPage() {
                   </button>
                 </div>
                 {errors.password && (
-                  <span className="c-field-error">{errors.password.message}</span>
+                  <span id="password-error" className="c-field-error">
+                    {errors.password.message}
+                  </span>
                 )}
               </div>
 
-              <Button type="submit" className="c-auth-submit" disabled={isSubmitting || loading}>
-                {loading || isSubmitting ? (
+              <Button type="submit" className="c-auth-submit" disabled={isSubmitting}>
+                {isSubmitting ? (
                   <>
                     <Loader2 size={16} className="c-spin" />
                     Signing in...
@@ -263,5 +279,9 @@ function LoginPage() {
 
 export const Route = createFileRoute("/login")({
   head: () => ({ meta: [{ title: "Sign in · Crucible" }] }),
+  validateSearch: (search: Record<string, unknown>): { redirect?: string; expired?: boolean } => ({
+    ...(typeof search.redirect === "string" ? { redirect: search.redirect } : {}),
+    ...(search.expired === true ? { expired: true } : {}),
+  }),
   component: LoginPage,
 });

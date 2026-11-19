@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -10,12 +10,18 @@ import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../components/ui/card";
 import { CrucibleLayout } from "../components/crucible/Layout";
+import { BackendOfflineNotice } from "../components/crucible/BackendStatus";
+import { useBackendHealth } from "../lib/use-backend-health";
 
 const registerSchema = z
   .object({
     fullName: z.string().min(1, "Full name is required"),
     email: z.string().min(1, "Email is required").email("Please enter a valid email"),
-    password: z.string().min(8, "Password must be at least 8 characters"),
+    // Mirrors the server's UserCreate bounds (bcrypt hashes at most 72 bytes).
+    password: z
+      .string()
+      .min(8, "Password must be at least 8 characters")
+      .refine((p) => new TextEncoder().encode(p).length <= 72, "Password must be at most 72 bytes"),
     confirmPassword: z.string().min(1, "Please confirm your password"),
   })
   .refine((data) => data.password === data.confirmPassword, {
@@ -27,10 +33,10 @@ type RegisterForm = z.infer<typeof registerSchema>;
 
 function RegisterPage() {
   const navigate = useNavigate();
+  const health = useBackendHealth();
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
 
   const {
@@ -41,21 +47,29 @@ function RegisterPage() {
     resolver: zodResolver(registerSchema),
   });
 
+  useEffect(() => {
+    if (!success) return;
+    const t = setTimeout(() => void navigate({ to: "/dashboard" }), 1200);
+    return () => clearTimeout(t);
+  }, [success, navigate]);
+
   const onSubmit = async (data: RegisterForm) => {
-    setLoading(true);
     setError(null);
     try {
       await registerAccount(data.email, data.password, data.fullName);
-      await login(data.email, data.password);
-      setSuccess(true);
-      setTimeout(() => {
-        navigate({ to: "/dashboard" });
-      }, 1200);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Registration failed. Please try again.");
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : String(err));
+      return;
     }
+    try {
+      await login(data.email, data.password);
+    } catch (err) {
+      setError(
+        `Account created, but signing in failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    setSuccess(true);
   };
 
   if (success) {
@@ -117,6 +131,9 @@ function RegisterPage() {
   return (
     <CrucibleLayout>
       <div className="c-auth-page">
+        <div style={{ width: "100%", maxWidth: 560 }}>
+          <BackendOfflineNotice health={health} onRetry={health.recheck} />
+        </div>
         <Card className="c-auth-card">
           <CardHeader className="c-auth-header">
             <div className="c-auth-icon">
@@ -144,10 +161,14 @@ function RegisterPage() {
                   placeholder="Your name"
                   autoComplete="name"
                   {...register("fullName")}
+                  aria-invalid={!!errors.fullName}
+                  aria-describedby={errors.fullName ? "fullName-error" : undefined}
                   className={errors.fullName ? "c-input-error" : ""}
                 />
                 {errors.fullName && (
-                  <span className="c-field-error">{errors.fullName.message}</span>
+                  <span id="fullName-error" className="c-field-error">
+                    {errors.fullName.message}
+                  </span>
                 )}
               </div>
 
@@ -159,9 +180,15 @@ function RegisterPage() {
                   placeholder="you@example.com"
                   autoComplete="email"
                   {...register("email")}
+                  aria-invalid={!!errors.email}
+                  aria-describedby={errors.email ? "email-error" : undefined}
                   className={errors.email ? "c-input-error" : ""}
                 />
-                {errors.email && <span className="c-field-error">{errors.email.message}</span>}
+                {errors.email && (
+                  <span id="email-error" className="c-field-error">
+                    {errors.email.message}
+                  </span>
+                )}
               </div>
 
               <div className="c-auth-field">
@@ -173,6 +200,8 @@ function RegisterPage() {
                     placeholder="At least 8 characters"
                     autoComplete="new-password"
                     {...register("password")}
+                    aria-invalid={!!errors.password}
+                    aria-describedby={errors.password ? "password-error" : undefined}
                     className={errors.password ? "c-input-error" : ""}
                   />
                   <button
@@ -185,7 +214,9 @@ function RegisterPage() {
                   </button>
                 </div>
                 {errors.password && (
-                  <span className="c-field-error">{errors.password.message}</span>
+                  <span id="password-error" className="c-field-error">
+                    {errors.password.message}
+                  </span>
                 )}
               </div>
 
@@ -198,6 +229,8 @@ function RegisterPage() {
                     placeholder="Repeat your password"
                     autoComplete="new-password"
                     {...register("confirmPassword")}
+                    aria-invalid={!!errors.confirmPassword}
+                    aria-describedby={errors.confirmPassword ? "confirmPassword-error" : undefined}
                     className={errors.confirmPassword ? "c-input-error" : ""}
                   />
                   <button
@@ -210,12 +243,14 @@ function RegisterPage() {
                   </button>
                 </div>
                 {errors.confirmPassword && (
-                  <span className="c-field-error">{errors.confirmPassword.message}</span>
+                  <span id="confirmPassword-error" className="c-field-error">
+                    {errors.confirmPassword.message}
+                  </span>
                 )}
               </div>
 
-              <Button type="submit" className="c-auth-submit" disabled={isSubmitting || loading}>
-                {loading || isSubmitting ? (
+              <Button type="submit" className="c-auth-submit" disabled={isSubmitting}>
+                {isSubmitting ? (
                   <>
                     <Loader2 size={16} className="c-spin" />
                     Creating account...
@@ -242,6 +277,7 @@ function RegisterPage() {
       <style>{`
         .c-auth-page {
           display: flex;
+          flex-direction: column;
           align-items: center;
           justify-content: center;
           min-height: 60vh;

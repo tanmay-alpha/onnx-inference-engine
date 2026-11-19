@@ -45,7 +45,7 @@ function ApiKeysPage() {
   const [newKeyExpiry, setNewKeyExpiry] = useState("");
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [revoking, setRevoking] = useState<string | null>(null);
 
   const loadKeys = async () => {
@@ -66,7 +66,7 @@ function ApiKeysPage() {
   }, []);
 
   const handleCreate = async () => {
-    if (!newKeyName.trim()) return;
+    if (!newKeyName.trim() || creating) return;
     setCreating(true);
     setError(null);
     try {
@@ -74,7 +74,9 @@ function ApiKeysPage() {
         newKeyName.trim(),
         newKeyExpiry ? parseInt(newKeyExpiry, 10) : undefined,
       );
+      setCopyState("idle");
       setCreatedKey(result);
+      setShowCreateDialog(false);
       await loadKeys();
       setNewKeyName("");
       setNewKeyExpiry("");
@@ -98,11 +100,15 @@ function ApiKeysPage() {
     }
   };
 
-  const copyKey = () => {
-    if (createdKey?.full_key) {
-      navigator.clipboard.writeText(createdKey.full_key);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+  const copyKey = async () => {
+    if (!createdKey?.full_key) return;
+    try {
+      // navigator.clipboard is undefined outside secure contexts and may be denied.
+      await navigator.clipboard.writeText(createdKey.full_key);
+      setCopyState("copied");
+      setTimeout(() => setCopyState("idle"), 2000);
+    } catch {
+      setCopyState("failed");
     }
   };
 
@@ -293,6 +299,7 @@ function ApiKeysPage() {
                           variant="ghost"
                           size="sm"
                           onClick={() => handleRevoke(key.id, key.name)}
+                          aria-label={`Revoke key ${key.name}`}
                           disabled={revoking === key.id}
                           title="Revoke key"
                           style={{ color: "var(--risk)" }}
@@ -413,7 +420,12 @@ function ApiKeysPage() {
                       borderRadius: 2,
                       padding: "4px 8px",
                       cursor: "pointer",
-                      color: copied ? "var(--ok)" : "var(--ink-muted)",
+                      color:
+                        copyState === "copied"
+                          ? "var(--ok)"
+                          : copyState === "failed"
+                            ? "var(--risk)"
+                            : "var(--ink-muted)",
                       display: "flex",
                       alignItems: "center",
                       gap: 4,
@@ -421,8 +433,12 @@ function ApiKeysPage() {
                       flexShrink: 0,
                     }}
                   >
-                    {copied ? <Check size={14} /> : <Copy size={14} />}
-                    {copied ? "Copied" : "Copy"}
+                    {copyState === "copied" ? <Check size={14} /> : <Copy size={14} />}
+                    {copyState === "copied"
+                      ? "Copied"
+                      : copyState === "failed"
+                        ? "Copy failed — select the key"
+                        : "Copy"}
                   </button>
                 </div>
                 <div
@@ -447,14 +463,7 @@ function ApiKeysPage() {
               </div>
             )}
             <DialogFooter>
-              <Button
-                onClick={() => {
-                  setCreatedKey(null);
-                  setShowCreateDialog(false);
-                }}
-              >
-                Done
-              </Button>
+              <Button onClick={() => setCreatedKey(null)}>Done</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

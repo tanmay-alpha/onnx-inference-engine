@@ -48,7 +48,7 @@ function ArchitecturePage() {
             How Crucible runs a model.
           </h1>
           <p className="c-muted">
-            Two separate runtimes. The native C++17 engine (20 ONNX operators, Eigen) runs CNNs such
+            Two separate runtimes. The native C++17 engine (25 ONNX operators, Eigen) runs CNNs such
             as ResNet18 and MobileNetV2 behind the FastAPI server and is checked against ONNX
             Runtime. A much smaller Rust interpreter (5 operators) is compiled to WebAssembly so the
             fraud model can be scored in the browser. They share the approach, not the code.
@@ -232,7 +232,7 @@ while ready not empty:
           <div className="c-spec-row">
             <div className="k">native core</div>
             <div className="v">
-              C++17 · Eigen GEMM · im2col conv · 20 ONNX ops · Python, C ABI and HTTP interfaces
+              C++17 · Eigen GEMM · im2col conv · 25 ONNX ops · Python, C ABI and HTTP interfaces
             </div>
           </div>
           <div className="c-spec-row">
@@ -252,8 +252,8 @@ while ready not empty:
           <div className="c-spec-row">
             <div className="k">verification</div>
             <div className="v">
-              Native: 70 parity cases against ONNX Runtime (incl. ResNet18, MobileNetV2). WASM: Rust
-              unit tests; no automated native↔WASM parity check yet
+              Native: 133 parity cases against ONNX Runtime (incl. ResNet18, MobileNetV2). WASM:
+              Rust unit tests; no automated native↔WASM parity check yet
             </div>
           </div>
           <div className="c-spec-row">
