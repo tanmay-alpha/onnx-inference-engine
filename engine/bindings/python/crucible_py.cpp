@@ -64,15 +64,12 @@ namespace {
 // One numpy ndarray -> one crucible::Tensor. The shape is read from
 // buf.shape and copied into the Tensor's std::vector<int64_t>; the
 // data pointer is copied element-by-element. This is the "honest
-// copy" path described in the file header.
+// copy" path described in the file header. A 0-d array becomes an
+// ONNX scalar (rank 0, one element).
 crucible::Tensor ndarray_to_tensor(const py::array_t<float,
                                        py::array::c_style |
                                        py::array::forcecast>& arr) {
     py::buffer_info buf = arr.request();
-    if (buf.ndim < 1) {
-        throw std::invalid_argument(
-            "Crucible: cannot convert 0-dim numpy array to Tensor");
-    }
     std::vector<int64_t> shape;
     shape.reserve(static_cast<size_t>(buf.ndim));
     for (py::ssize_t d : buf.shape) {

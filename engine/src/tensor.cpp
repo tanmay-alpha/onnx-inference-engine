@@ -78,7 +78,13 @@ void check_element_budget(int64_t elements, const char* what) {
 
 ScopedDeadline::ScopedDeadline(int64_t timeout_ms) : previous_(g_deadline_ns) {
     if (timeout_ms > 0) {
-        const int64_t deadline = steady_now_ns() + timeout_ms * 1'000'000;
+        // Saturate instead of overflowing (signed overflow is UB): a budget
+        // past the end of the steady clock's range simply never fires.
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        const int64_t now = steady_now_ns();
+        const int64_t deadline = timeout_ms > (kMax - now) / 1'000'000
+                                     ? kMax
+                                     : now + timeout_ms * 1'000'000;
         // Nested scopes can only tighten the deadline.
         g_deadline_ns = (previous_ != 0 && previous_ < deadline) ? previous_ : deadline;
     }
@@ -99,14 +105,13 @@ void check_deadline(const char* where) {
 Tensor::Tensor(std::vector<int64_t> shape, float fill)
     : shape_(std::move(shape))
 {
-    const int64_t n = shape_product_or_throw(shape_);
+    // An empty shape is an ONNX scalar: one element. Only the default
+    // constructor produces the data-less placeholder.
+    const int64_t n = shape_.empty() ? 1 : shape_product_or_throw(shape_);
     check_element_budget(n, "Tensor");
     if (n > 0) {
         data_.assign(static_cast<size_t>(n), fill);
     }
-    // For rank-0 tensors we deliberately leave data_ empty: size() returns 0
-    // and data() returns nullptr. This is the convention used by NumPy for
-    // 0-d arrays.
 }
 
 Tensor::Tensor(std::vector<int64_t> shape, std::vector<float> data)
@@ -188,12 +193,14 @@ int64_t Tensor::compute_offset(const std::vector<int64_t>& indices) const {
 // -----------------------------------------------------------------------------
 
 Tensor Tensor::reshape(std::vector<int64_t> new_shape) const {
-    // Validate the new shape first — this catches negative / zero dimensions
+    // Validate the new shape first — this catches negative dimensions
     // before we compare sizes. shape_product_or_throw throws std::invalid_argument.
-    const int64_t new_total = shape_product_or_throw(new_shape);
+    // An empty new shape is a scalar when there is exactly one element
+    // (ONNX Reshape to []); the data-less placeholder also keeps rank 0.
+    const int64_t new_total = (new_shape.empty() && size() == 1)
+                                  ? 1
+                                  : shape_product_or_throw(new_shape);
 
-    // If the new total differs from the current one, reject. Special case:
-    // both rank-0 (new_total = old_total = 0) is allowed.
     if (new_total != size()) {
         throw std::invalid_argument(
             "Tensor::reshape: cannot reshape size " + std::to_string(size()) +

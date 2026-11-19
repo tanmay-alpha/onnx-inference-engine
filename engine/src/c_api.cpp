@@ -76,27 +76,30 @@ thread_local std::string g_last_error;
 // Map an exception type to the most specific status code we know
 // about. Anything we don't recognise is bucketed as INTERNAL so the
 // caller knows the failure isn't part of the documented behaviour.
+//
+// Classification is by exception type first. Messages embed model- and
+// caller-controlled text (file paths, node and tensor names), so substring
+// search would misfile e.g. an I/O error on "unsupported.onnx"; only fixed
+// message PREFIXES emitted by the parser are matched.
 CrucibleStatus classify(const std::exception& e) {
     if (dynamic_cast<const std::invalid_argument*>(&e) != nullptr) {
         return CRUCIBLE_ERR_INVALID_ARGUMENT;
     }
+    if (dynamic_cast<const crucible::UnsupportedError*>(&e) != nullptr) {
+        return CRUCIBLE_ERR_UNSUPPORTED;
+    }
+    if (dynamic_cast<const crucible::ResourceLimitError*>(&e) != nullptr) {
+        return CRUCIBLE_ERR_RUNTIME;
+    }
     if (dynamic_cast<const std::runtime_error*>(&e) != nullptr) {
-        // The engine signals categories through message prefixes: the
-        // parser prefixes every error with "ONNX: ", file-access failures
-        // use the phrases below, and the executor says "unsupported" /
-        // "not supported" for features it rejects.
         const std::string what = e.what() ? e.what() : "";
-        auto has = [&](const char* s) { return what.find(s) != std::string::npos; };
-        if (has("unsupported") || has("not supported") || has("external data")) {
-            return CRUCIBLE_ERR_UNSUPPORTED;
-        }
-        if (has("ONNX: cannot open") || has("ONNX: read error") ||
-            has("ONNX: cannot determine file size") || has("is empty")) {
+        auto starts = [&](const char* p) { return what.rfind(p, 0) == 0; };
+        // load_model's file-access failures (see onnx_parser.cpp).
+        if (starts("ONNX: cannot open file ") || starts("ONNX: read error on ") ||
+            starts("ONNX: cannot determine file size of ") || starts("ONNX: file ")) {
             return CRUCIBLE_ERR_IO;
         }
-        if (what.rfind("ONNX: ", 0) == 0) {
-            return CRUCIBLE_ERR_PARSE;
-        }
+        if (starts("ONNX: ")) return CRUCIBLE_ERR_PARSE;
         return CRUCIBLE_ERR_RUNTIME;
     }
     return CRUCIBLE_ERR_INTERNAL;
@@ -267,7 +270,7 @@ extern "C" CRUCIBLE_API CrucibleStatus crucible_run(
         std::unordered_map<std::string, crucible::Tensor> cpp_inputs;
         for (int32_t i = 0; i < num_inputs; ++i) {
             const auto& desc = input_descs[i];
-            if (desc.data == nullptr || desc.size < 0 || desc.rank < 0 ||
+            if ((desc.data == nullptr && desc.size != 0) || desc.size < 0 || desc.rank < 0 ||
                 (desc.rank > 0 && desc.shape == nullptr)) {
                 store_error(CRUCIBLE_ERR_INVALID_ARGUMENT,
                     "input descriptor is malformed");

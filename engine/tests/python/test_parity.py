@@ -131,9 +131,18 @@ def test_softmax_opset11_coerces_to_2d(shape, axis, tmp_path):
 
 
 # --------------------------------------------------------------------------
-# Add broadcasting (numpy semantics)
+# Add / Sub / Mul / Div broadcasting (numpy semantics)
 # --------------------------------------------------------------------------
 
+BINARY_OPS = ["Add", "Sub", "Mul", "Div"]
+
+
+def _divisor_safe(op, arr):
+    # Keep Div away from near-zero denominators so rtol stays meaningful.
+    return np.where(np.abs(arr) < 0.25, np.float32(0.5), arr).astype(np.float32) if op == "Div" else arr
+
+
+@pytest.mark.parametrize("op", BINARY_OPS)
 @pytest.mark.parametrize(
     "a_shape,b_shape",
     [
@@ -145,17 +154,121 @@ def test_softmax_opset11_coerces_to_2d(shape, axis, tmp_path):
         ((4, 1), (1, 6)),
         ((5,), (2, 3, 5)),
         ((2, 3), ()),
+        ((0, 3), (1, 3)),
     ],
 )
-def test_add_broadcast(a_shape, b_shape, tmp_path):
+def test_binary_broadcast(op, a_shape, b_shape, tmp_path):
     a = _rand(*a_shape, seed=1)
     b = _rand(*b_shape, seed=2) if b_shape else np.array(1.5, dtype=np.float32)
+    b = _divisor_safe(op, b)
     out_shape = np.broadcast_shapes(a_shape, b_shape)
-    node = helper.make_node("Add", ["A", "B"], ["Y"])
+    node = helper.make_node(op, ["A", "B"], ["Y"])
     model = _make_model(
         [node], [_vi("A", a_shape)], [_vi("Y", out_shape)], initializers=[_init("B", b)]
     )
     _check_single(model, {"A": a}, tmp_path)
+
+
+@pytest.mark.parametrize("op", BINARY_OPS)
+def test_binary_runtime_operands_and_scalar_lhs(op, tmp_path):
+    # Both operands are graph inputs; the left one is a 0-d scalar, so
+    # operand order matters for Sub / Div.
+    a = np.array(2.5, dtype=np.float32)
+    b = _divisor_safe(op, _rand(3, 4, seed=3))
+    node = helper.make_node(op, ["A", "B"], ["Y"])
+    model = _make_model([node], [_vi("A", []), _vi("B", b.shape)], [_vi("Y", b.shape)])
+    _check_single(model, {"A": a, "B": b}, tmp_path)
+
+
+# --------------------------------------------------------------------------
+# Clip
+# --------------------------------------------------------------------------
+
+_CLIP_X = np.concatenate(
+    [_rand(20, seed=4) * 3, np.array([-np.inf, np.inf, np.nan], dtype=np.float32)]
+)
+
+
+@pytest.mark.parametrize("attrs", [{}, {"min": -1.0}, {"max": 0.5}, {"min": -0.5, "max": 2.0}])
+def test_clip_opset6_attributes(attrs, tmp_path):
+    node = helper.make_node("Clip", ["X"], ["Y"], **attrs)
+    model = _make_model([node], [_vi("X", _CLIP_X.shape)], [_vi("Y", _CLIP_X.shape)], opset=6)
+    _check_single(model, {"X": _CLIP_X}, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "lo,hi",
+    [(None, None), (-1.0, None), (None, 0.5), (-0.5, 2.0), (2.0, 1.0), ([0.25], None)],
+)
+def test_clip_opset13_initializer_bounds(lo, hi, tmp_path):
+    # None = absent (empty input name); a one-element 1-D bound is accepted
+    # as a scalar, as ONNX Runtime does.
+    names, inits = ["X"], []
+    for name, value in (("lo", lo), ("hi", hi)):
+        if value is None:
+            names.append("")
+        else:
+            names.append(name)
+            inits.append(_init(name, value))
+    while names[-1] == "":
+        names.pop()
+    node = helper.make_node("Clip", names, ["Y"])
+    model = _make_model([node], [_vi("X", _CLIP_X.shape)], [_vi("Y", _CLIP_X.shape)], inits, opset=13)
+    _check_single(model, {"X": _CLIP_X}, tmp_path)
+
+
+def test_clip_opset13_runtime_scalar_bounds(tmp_path):
+    x = _rand(3, 5, seed=5) * 2
+    node = helper.make_node("Clip", ["X", "lo", "hi"], ["Y"])
+    model = _make_model(
+        [node], [_vi("X", x.shape), _vi("lo", []), _vi("hi", [])], [_vi("Y", x.shape)], opset=13
+    )
+    feeds = {"X": x, "lo": np.array(-0.75, np.float32), "hi": np.array(1.25, np.float32)}
+    _check_single(model, feeds, tmp_path)
+
+
+# --------------------------------------------------------------------------
+# Transpose
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "shape,perm",
+    [
+        ((2, 3, 4, 5), None),
+        ((2, 3, 4, 5), [0, 2, 3, 1]),
+        ((2, 3, 4, 5), [3, 1, 0, 2]),
+        ((6, 7), [1, 0]),
+        ((6, 7), [0, 1]),
+        ((5,), None),
+        ((1, 4, 1, 3), [2, 0, 3, 1]),
+    ],
+)
+def test_transpose(shape, perm, tmp_path):
+    x = _rand(*shape, seed=6)
+    kw = {} if perm is None else {"perm": perm}
+    out_shape = np.transpose(x, perm).shape
+    node = helper.make_node("Transpose", ["X"], ["Y"], **kw)
+    model = _make_model([node], [_vi("X", shape)], [_vi("Y", out_shape)])
+    _check_single(model, {"X": x}, tmp_path)
+
+
+# --------------------------------------------------------------------------
+# rank-0 (scalar) tensors
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("op", ["Relu", "Sigmoid", "Tanh", "Elu"])
+def test_unary_on_scalar_input(op, tmp_path):
+    node = helper.make_node(op, ["X"], ["Y"])
+    model = _make_model([node], [_vi("X", [])], [_vi("Y", [])])
+    _check_single(model, {"X": np.array(-0.7, np.float32)}, tmp_path)
+
+
+def test_reshape_to_scalar(tmp_path):
+    x = np.array([[3.5]], np.float32)
+    shape = numpy_helper.from_array(np.array([], dtype=np.int64), "shape")
+    node = helper.make_node("Reshape", ["X", "shape"], ["Y"])
+    model = _make_model([node], [_vi("X", x.shape)], [_vi("Y", [])], [shape])
+    _check_single(model, {"X": x}, tmp_path)
 
 
 # --------------------------------------------------------------------------
@@ -394,9 +507,33 @@ def test_deadline_stops_long_running_graph(tmp_path):
 
 def test_rejects_unsupported_op(tmp_path):
     x = _rand(2, 3)
-    node = helper.make_node("Mul", ["X", "X"], ["Y"])
+    node = helper.make_node("Cos", ["X"], ["Y"])
     model = _make_model([node], [_vi("X", x.shape)], [_vi("Y", x.shape)])
-    _expect_reject(model, {"X": x}, tmp_path, "Mul")
+    _expect_reject(model, {"X": x}, tmp_path, "Cos")
+
+
+def test_rejects_non_scalar_clip_bound(tmp_path):
+    x = _rand(2, 3)
+    node = helper.make_node("Clip", ["X", "lo"], ["Y"], name="clip_it")
+    model = _make_model([node], [_vi("X", x.shape)], [_vi("Y", x.shape)],
+                        [_init("lo", [0.0, 1.0])], opset=13)
+    _expect_reject(model, {"X": x}, tmp_path, "clip_it.*scalar")
+
+
+def test_rejects_invalid_transpose_perm(tmp_path):
+    x = _rand(2, 3)
+    node = helper.make_node("Transpose", ["X"], ["Y"], perm=[1, 1])
+    model = _make_model([node], [_vi("X", x.shape)], [_vi("Y", None)])
+    _expect_reject(model, {"X": x}, tmp_path, "permutation")
+
+
+def test_rejects_wrong_typed_attribute(tmp_path):
+    # A TENSOR-typed alpha used to be read as 0.0 (silently Relu).
+    x = _rand(2, 3)
+    node = helper.make_node("LeakyRelu", ["X"], ["Y"])
+    node.attribute.append(helper.make_attribute("alpha", _init("a", 0.3)))
+    model = _make_model([node], [_vi("X", x.shape)], [_vi("Y", None)])
+    _expect_reject(model, {"X": x}, tmp_path, "alpha")
 
 
 def test_rejects_dilated_conv(tmp_path):
@@ -423,7 +560,6 @@ def test_rejects_ceil_mode(tmp_path):
 
 
 def test_rejects_wrong_input_shape(tmp_path):
-    x = _rand(2, 3)
     node = helper.make_node("Relu", ["X"], ["Y"])
     model = _make_model([node], [_vi("X", [2, 3])], [_vi("Y", [2, 3])])
     _expect_reject(model, {"X": _rand(3, 3)}, tmp_path, "shape")

@@ -80,6 +80,26 @@ TEST(TensorReshape, ToZeroDimensional) {
     EXPECT_EQ(r.size(), 0);  // rank-0 has size 0 by convention
 }
 
+TEST(TensorScalar, EmptyShapeFillConstructorHoldsOneElement) {
+    // An empty shape is an ONNX scalar (like a NumPy 0-d array), so every
+    // kernel that allocates `Tensor(input.shape())` gets room for it.
+    Tensor s(std::vector<int64_t>{}, 3.0f);
+    EXPECT_EQ(s.rank(), 0);
+    ASSERT_EQ(s.size(), 1);
+    EXPECT_FLOAT_EQ(s.data()[0], 3.0f);
+    EXPECT_FLOAT_EQ(s.at({}), 3.0f);
+}
+
+TEST(TensorScalar, ReshapeBetweenScalarAndOneElement) {
+    Tensor one({1, 1}, std::vector<float>{5.0f});
+    Tensor s = one.reshape({});
+    EXPECT_TRUE(s.shape().empty());
+    ASSERT_EQ(s.size(), 1);
+    EXPECT_FLOAT_EQ(s.data()[0], 5.0f);
+    EXPECT_EQ(s.reshape({1}).shape(), (std::vector<int64_t>{1}));
+    EXPECT_THROW(Tensor({2}, 1.0f).reshape({}), std::invalid_argument);
+}
+
 TEST(TensorReshape, ThrowsOnSizeMismatch) {
     Tensor t({2, 3}, {1, 2, 3, 4, 5, 6});
     EXPECT_THROW(t.reshape({7}),   std::invalid_argument);

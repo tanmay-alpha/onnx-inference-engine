@@ -53,9 +53,12 @@ struct RunOptions {
 //     shape contradicts the model's declared static dimensions
 //   * shape / rank mismatch inside an operator
 // Throws ResourceLimitError (a std::runtime_error) when a tensor would
-// exceed options.max_tensor_elements.
+// exceed options.max_tensor_elements / max_total_elements, or the run
+// passes options.timeout_ms.
+// Throws UnsupportedError (a std::runtime_error) on an unsupported operator,
+// domain, attribute value or initializer dtype.
 // Throws std::runtime_error on:
-//   * unsupported operator, domain or attribute value
+//   * an invalid node (bad attribute value, non-scalar Clip bound, ...)
 //   * graph with a cycle
 //   * a node consuming a tensor that is neither a graph input, an
 //     initializer, nor a prior node's output

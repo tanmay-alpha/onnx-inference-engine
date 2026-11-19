@@ -45,6 +45,15 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The model uses an operator, attribute value or data type that Crucible
+// deliberately does not implement (rejected rather than approximated).
+// Distinct from malformed input so callers (the C ABI) can classify it
+// without parsing messages that embed model-controlled names.
+class UnsupportedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class ScopedElementLimit {
 public:
     explicit ScopedElementLimit(int64_t max_elements);
@@ -79,16 +88,19 @@ class Tensor {
 public:
     // ---- Constructors --------------------------------------------------------
 
-    /// Empty tensor (rank 0, size 0). Mostly useful as a placeholder before
-    /// assignment. Constructed inline so `Tensor t;` is cheap (no heap alloc).
+    /// Placeholder: rank 0 with NO data (size 0). Not a valid ONNX value;
+    /// used before assignment and for absent optional inputs. Constructed
+    /// inline so `Tensor t;` is cheap (no heap alloc).
     Tensor() = default;
 
-    /// Allocate `prod(shape)` floats initialised to `fill`.
-    /// Throws std::invalid_argument if any dimension is non-positive.
+    /// Allocate `prod(shape)` floats initialised to `fill`. An empty shape
+    /// is an ONNX scalar (rank 0, one element), like NumPy's 0-d arrays.
+    /// Throws std::invalid_argument if any dimension is negative.
     Tensor(std::vector<int64_t> shape, float fill = 0.0f);
 
     /// Wrap a caller-owned buffer. The data is copied (no aliasing).
-    /// Throws std::invalid_argument if data.size() != prod(shape).
+    /// Throws std::invalid_argument if data.size() != prod(shape); an empty
+    /// shape accepts one value (scalar) or none (the placeholder).
     Tensor(std::vector<int64_t> shape, std::vector<float> data);
 
     // ---- Raw buffer access ---------------------------------------------------
@@ -114,8 +126,9 @@ public:
     // ---- Shape operations ---------------------------------------------------
 
     /// Return a new tensor with the same data viewed under a different shape.
-    /// Total element count must match. Throws std::invalid_argument otherwise
-    /// (or if any new dimension is non-positive).
+    /// Total element count must match; an empty `new_shape` is a scalar and
+    /// needs exactly one element (or none, for the placeholder). Throws
+    /// std::invalid_argument otherwise (or if any new dimension is negative).
     /// Source tensor is unchanged.
     Tensor reshape(std::vector<int64_t> new_shape) const;
 

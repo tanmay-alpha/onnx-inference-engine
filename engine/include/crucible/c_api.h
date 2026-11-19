@@ -23,17 +23,16 @@
  *      `crucible_last_error()`. Clients never have to translate C++
  *      exception text.
  *
- *   4. Caller-owned buffers for tensor data. `crucible_run` accepts
- *      raw `float*` input pointers and a caller-allocated `float*`
- *      output buffer. The ABI does not allocate on the caller's
- *      behalf for hot-path data — only for the model handle and
- *      string metadata.
+ *   4. Explicit buffer ownership. `crucible_run` copies the caller's
+ *      input buffers; it returns each output as engine-allocated data
+ *      and shape arrays that the caller releases with
+ *      `crucible_free_array`.
  *
- *   5. Not thread-safe. The engine reads thread-local error state, so
- *      two threads sharing a model and calling `crucible_run` would race
- *      on the error string. This is documented at the top of
- *      `crucible_load`. Multithreaded use needs a per-thread model or a
- *      thread-safety layer; neither exists today.
+ *   5. Threading. The error buffer is thread-local and a run never mutates
+ *      the model, so several threads may call `crucible_run` on the same
+ *      model concurrently. `crucible_free` must not race with any other
+ *      call on that model, and `crucible_last_error()` reports only the
+ *      calling thread's last failure.
  *
  * Stable API guarantee: functions and structs in this header are
  * versioned. The implementation may gain new fields at the END of
@@ -115,11 +114,7 @@ typedef struct CrucibleModelInfo {
 } CrucibleModelInfo;
 
 /** Load a .onnx model from disk. Returns NULL on failure; the error
- *  message is then available via crucible_last_error().
- *
- *  NOT THREAD-SAFE: the returned model shares thread-local state with
- *  crucible_run / crucible_free. There is no per-handle error buffer,
- *  so drive one model per thread. */
+ *  message is then available via crucible_last_error() on this thread. */
 CRUCIBLE_API CrucibleModel* crucible_load(const char* path);
 
 /** Populate a model-info struct. The caller is responsible for sizing
@@ -140,7 +135,7 @@ typedef struct CrucibleTensorDesc {
     int64_t* shape;       /* row-major dimensions; may be NULL only if rank==0 */
     int32_t  rank;        /* number of dimensions; must equal length of shape */
     int64_t  size;        /* total element count, must equal prod(shape) */
-    const float* data;    /* row-major floats; length must equal size */
+    const float* data;    /* row-major floats; length must equal size (NULL ok if size==0) */
 } CrucibleTensorDesc;
 
 /** Run a single inference. Inputs and outputs are matched by index
@@ -148,16 +143,17 @@ typedef struct CrucibleTensorDesc {
  *  (populated via crucible_model_info).
  *
  *  Semantics:
- *    - inputs and input_descs must each have length >= num_inputs.
- *      Only the first num_inputs are read.
- *    - outputs and output_descs must each have length >= num_outputs.
- *      The runtime fills the first num_outputs; the caller is
- *      responsible for the buffers. For each output:
- *        - the shape is written to output_descs[i].shape
- *          (engine-allocated; freed by the caller via free()).
- *        - output_descs[i].size is set to the number of elements.
- *        - output_descs[i].rank is set to the number of dimensions.
- *        - outputs[i] is filled with rank-major float32 data.
+ *    - input_descs must have length >= num_inputs (== the model's input
+ *      count). Only the first num_inputs are read.
+ *    - outputs and output_descs must each have length >= num_outputs
+ *      (== the model's output count). Only the FIRST output is computed:
+ *        - output_descs[0].shape / outputs[0] receive malloc'd arrays
+ *          (shape is NULL for rank 0, data is NULL for size 0); release
+ *          both with crucible_free_array.
+ *        - output_descs[0].size / .rank are set to the element count
+ *          and number of dimensions; data is row-major float32.
+ *        - outputs[i] / output_descs[i] for i >= 1 are reported absent
+ *          (NULL buffers, rank 0, size 0).
  *
  *  Returns CRUCIBLE_OK on success. On failure, the output buffers
  *  are in an undefined state; the caller should not read them. */
@@ -169,6 +165,7 @@ CRUCIBLE_API CrucibleStatus crucible_run(
     int32_t num_outputs
 );
 
+/** Release an array returned by crucible_run (output data or shape). NULL is a no-op. */
 CRUCIBLE_API void crucible_free_array(void* ptr);
 
 #ifdef __cplusplus

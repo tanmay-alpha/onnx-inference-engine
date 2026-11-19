@@ -28,10 +28,11 @@
 
 namespace crucible {
 
-// A single attribute on a node. MobileNetV2 uses only float and int;
-// we expose those as a tagged union.
+// A single attribute on a node, as a tagged union. Kinds Crucible has no
+// representation for (tensor, graph, strings, ...) are kept as Unsupported
+// so a consumer that reads them fails instead of seeing a default value.
 struct Attribute {
-    enum class Type { Float, Int, FloatArray, IntArray, String };
+    enum class Type { Float, Int, FloatArray, IntArray, String, Unsupported };
     Type type = Type::Float;
     float f = 0.0f;
     int64_t i = 0;

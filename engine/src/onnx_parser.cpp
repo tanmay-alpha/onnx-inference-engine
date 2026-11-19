@@ -290,7 +290,7 @@ static TensorParseResult parse_tensor(Cursor& c) {
     }
 
     if (t.external) {
-        throw std::runtime_error(
+        throw UnsupportedError(
             "ONNX: initializer '" + t.name + "' uses external data "
             "(weights stored outside the .onnx file); Crucible only loads "
             "self-contained models");
@@ -324,12 +324,21 @@ static TensorParseResult parse_tensor(Cursor& c) {
 //   field 2 = f   (float,  via fixed32)
 //   field 3 = i   (int64,  via varint)
 //   field 4 = s   (bytes,  via length-delimited)
-//   field 7 = ints  (packed repeated int64)
-//   field 8 = floats (packed repeated float)
+//   field 7 = floats (packed repeated float)
+//   field 8 = ints   (packed repeated int64)
+//   field 20 = type  (AttributeProto.AttributeType)
+// The declared type wins over the inferred one: an empty `ints` list has
+// no payload field at all, and tensor/graph/strings attributes have no
+// representation here and must not read back as a default float.
 static Attribute parse_attribute(Cursor& c) {
     Attribute a;
+    int64_t declared = -1;
+    bool has_value = false;
     while (!c.eof()) {
         auto tag = c.read_tag();
+        if (tag.field >= 2 && tag.field <= 8 && tag.field != 5 && tag.field != 6) {
+            has_value = true;
+        }
         switch (tag.field) {
             case 1: {  // name
                 auto bytes = c.read_length_delimited();
@@ -381,13 +390,25 @@ static Attribute parse_attribute(Cursor& c) {
                 a.type = Attribute::Type::IntArray;
                 break;
             }
+            case 20:  // type (AttributeType enum)
+                declared = static_cast<int64_t>(c.read_varint());
+                break;
             default:
                 c.skip_field(tag.wire);
                 break;
         }
     }
-    // Extract name from a.s if it wasn't set — but actually, the name is
-    // a separate field; we set it in the calling parser, not here.
+    switch (declared) {
+        case -1:  // no declared type (old exporters): keep the inferred kind
+            if (!has_value) a.type = Attribute::Type::Unsupported;
+            break;
+        case 1: a.type = Attribute::Type::Float;      break;
+        case 2: a.type = Attribute::Type::Int;        break;
+        case 3: a.type = Attribute::Type::String;     break;
+        case 6: a.type = Attribute::Type::FloatArray; break;
+        case 7: a.type = Attribute::Type::IntArray;   break;
+        default: a.type = Attribute::Type::Unsupported; break;
+    }
     return a;
 }
 

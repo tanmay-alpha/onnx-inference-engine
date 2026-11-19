@@ -75,7 +75,15 @@ endif()
 # -----------------------------------------------------------------------------
 # The ONNX parser (src/onnx_parser.cpp) is a hermetic protobuf wire-format
 # reader, so the core library depends only on Eigen (header-only).
-set(CRUCIBLE_CORE_SOURCES
+#
+# Every source compiles ONCE into the OBJECT library `crucible_objects`
+# (position-independent, see CMAKE_POSITION_INDEPENDENT_CODE above). Those
+# objects are archived into the static `crucible_core` (tests, benchmarks,
+# Python bindings) and, with CRUCIBLE_BUILD_SHARED=ON, linked into the
+# shared `crucible` library as well.
+option(CRUCIBLE_BUILD_SHARED "Build shared library (libcrucible) for FFI" OFF)
+
+add_library(crucible_objects OBJECT
     src/tensor.cpp
     src/onnx_parser.cpp
     src/executor.cpp
@@ -84,58 +92,24 @@ set(CRUCIBLE_CORE_SOURCES
     src/ops/conv2d.cpp
     src/ops/pooling.cpp
     src/ops/norm.cpp
-    # C ABI for the Rust CLI.
-    # Built into the static core so the symbols are always available;
-    # also exported via the SHARED library below for the FFI consumers.
+    # C ABI for the Rust CLI (exported by the shared library below).
     src/c_api.cpp
 )
 
-add_library(crucible_core STATIC ${CRUCIBLE_CORE_SOURCES})
-
-add_library(crucible::core ALIAS crucible_core)
-
-# -----------------------------------------------------------------------------
-# Shared library: crucible (the artifact consumed by the Rust CLI)
-# -----------------------------------------------------------------------------
-# The Rust CLI links against the SHARED library at runtime
-# (libcrucible.so / libcrucible.dylib / crucible.dll). We mirror the
-# static core's sources into the shared target so the C ABI symbols
-# are visible in exactly one place. BUILD_SHARED_LIBS is OFF by
-# default to keep the static-core path the default for tests/bench;
-# enable with -DCRUCIBLE_BUILD_SHARED=ON when building for the CLI.
-option(CRUCIBLE_BUILD_SHARED "Build shared library (libcrucible) for FFI" OFF)
-if(CRUCIBLE_BUILD_SHARED)
-    add_library(crucible SHARED ${CRUCIBLE_CORE_SOURCES})
-    add_library(crucible::shared ALIAS crucible)
-    target_include_directories(crucible
-        PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:include>
-    )
-    target_link_libraries(crucible PUBLIC crucible_core)
-    target_compile_definitions(crucible PRIVATE CRUCIBLE_BUILDING_DLL=1)
-    set_target_properties(crucible PROPERTIES
-        VERSION   ${PROJECT_VERSION}
-        SOVERSION ${PROJECT_VERSION_MAJOR}
-    )
-endif()
-
-target_include_directories(crucible_core
+target_include_directories(crucible_objects
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
 
-# Empty PUBLIC link block: third-party deps are attached conditionally below
-# so that the scaffold builds even before submodules are initialised.
-target_link_libraries(crucible_core PUBLIC)
-
+# Third-party deps are attached conditionally so that the scaffold
+# configures even before submodules are initialised.
 if(EXISTS "${CRUCIBLE_THIRD_PARTY}/eigen/CMakeLists.txt")
-    target_link_libraries(crucible_core PUBLIC Eigen3::Eigen)
+    target_link_libraries(crucible_objects PUBLIC Eigen3::Eigen)
 endif()
 
 # Compiler flags
-target_compile_options(crucible_core PRIVATE
+target_compile_options(crucible_objects PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive->
 )
@@ -145,14 +119,43 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     # Enable per-build with -DCRUCIBLE_MARCH_NATIVE=ON.
     option(CRUCIBLE_MARCH_NATIVE "Enable -march=native for Release builds" OFF)
     if(CRUCIBLE_MARCH_NATIVE)
-        target_compile_options(crucible_core PRIVATE $<$<CONFIG:Release>:-march=native>)
+        target_compile_options(crucible_objects PRIVATE $<$<CONFIG:Release>:-march=native>)
     endif()
 endif()
 
 if(CRUCIBLE_WARNINGS_AS_ERRORS)
-    target_compile_options(crucible_core PRIVATE
+    target_compile_options(crucible_objects PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror>
         $<$<CXX_COMPILER_ID:MSVC>:/WX>
+    )
+endif()
+
+if(CRUCIBLE_BUILD_SHARED)
+    # The objects are shared with the DLL, so they must carry the C ABI's
+    # dllexport (MSVC) marking; ELF/Mach-O export via visibility("default")
+    # regardless. Static consumers are unaffected.
+    target_compile_definitions(crucible_objects PRIVATE CRUCIBLE_BUILDING_DLL=1)
+endif()
+
+# Linking an OBJECT library adds its objects to the direct dependent only;
+# transitive consumers get just its usage requirements (includes, Eigen).
+add_library(crucible_core STATIC)
+target_link_libraries(crucible_core PUBLIC crucible_objects)
+add_library(crucible::core ALIAS crucible_core)
+
+# -----------------------------------------------------------------------------
+# Shared library: crucible (the artifact consumed by the Rust CLI)
+# -----------------------------------------------------------------------------
+# libcrucible.so / libcrucible.dylib / crucible.dll, built from the same
+# objects as crucible_core (no second compile, no static core linked in).
+# OFF by default to keep the static-core path the default for tests/bench.
+if(CRUCIBLE_BUILD_SHARED)
+    add_library(crucible SHARED)
+    add_library(crucible::shared ALIAS crucible)
+    target_link_libraries(crucible PUBLIC crucible_objects)
+    set_target_properties(crucible PROPERTIES
+        VERSION   ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
     )
 endif()
 

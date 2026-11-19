@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -124,6 +125,11 @@ std::string node_label(const GraphNode& n) {
     throw std::runtime_error(node_label(n) + ": " + msg);
 }
 
+// A feature Crucible deliberately does not implement (vs. a malformed model).
+[[noreturn]] void node_unsupported(const GraphNode& n, const std::string& msg) {
+    throw UnsupportedError(node_label(n) + ": " + msg);
+}
+
 const char* onnx_dtype_name(int32_t t) {
     switch (t) {
         case 1: return "float32";   case 2: return "uint8";
@@ -153,15 +159,18 @@ int64_t attr_int(const GraphNode& n, const char* key, int64_t dflt) {
     node_error(n, std::string("attribute '") + key + "' must be an int");
 }
 
-float attr_float(const GraphNode& n, const char* key, float dflt) {
+// `finite_only` = false still rejects NaN but admits +-inf (Clip bounds).
+float attr_float(const GraphNode& n, const char* key, float dflt,
+                 bool finite_only = true) {
     const Attribute* a = find_attr(n, key);
     if (!a) return dflt;
     float v;
     if (a->type == Attribute::Type::Float) v = a->f;
     else if (a->type == Attribute::Type::Int) v = static_cast<float>(a->i);
     else node_error(n, std::string("attribute '") + key + "' must be a float");
-    if (!std::isfinite(v)) {
-        node_error(n, std::string("attribute '") + key + "' is not finite");
+    if (finite_only ? !std::isfinite(v) : std::isnan(v)) {
+        node_error(n, std::string("attribute '") + key + "' is not " +
+                          (finite_only ? "finite" : "a number"));
     }
     return v;
 }
@@ -196,10 +205,10 @@ int checked_int(const GraphNode& n, int64_t v, const char* what) {
 
 const std::vector<std::string>& supported_op_list() {
     static const std::vector<std::string> ops = {
-        "Add", "AveragePool", "BatchNormalization", "Concat", "Conv",
-        "Dropout", "Elu", "Flatten", "Gelu", "Gemm", "GlobalAveragePool",
-        "Identity", "LeakyRelu", "MatMul", "MaxPool", "Relu", "Reshape",
-        "Sigmoid", "Softmax", "Tanh",
+        "Add", "AveragePool", "BatchNormalization", "Clip", "Concat", "Conv",
+        "Div", "Dropout", "Elu", "Flatten", "Gelu", "Gemm", "GlobalAveragePool",
+        "Identity", "LeakyRelu", "MatMul", "MaxPool", "Mul", "Relu", "Reshape",
+        "Sigmoid", "Softmax", "Sub", "Tanh", "Transpose",
     };
     return ops;
 }
@@ -218,11 +227,11 @@ struct Window2D {
 Window2D window_attrs(const GraphNode& n, bool kernel_required) {
     const std::string auto_pad = attr_string(n, "auto_pad", "NOTSET");
     if (auto_pad != "NOTSET" && auto_pad != "VALID") {
-        node_error(n, "auto_pad='" + auto_pad +
-                          "' is not supported (only NOTSET or VALID)");
+        node_unsupported(n, "auto_pad='" + auto_pad +
+                                "' is not supported (only NOTSET or VALID)");
     }
     for (int64_t d : attr_ints(n, "dilations", {})) {
-        if (d != 1) node_error(n, "dilations other than 1 are not supported");
+        if (d != 1) node_unsupported(n, "dilations other than 1 are not supported");
     }
 
     Window2D w;
@@ -232,8 +241,8 @@ Window2D window_attrs(const GraphNode& n, bool kernel_required) {
     }
     if (!kernel.empty()) {
         if (kernel.size() != 2) {
-            node_error(n, "only 2-D windows are supported (kernel_shape has " +
-                              std::to_string(kernel.size()) + " dims)");
+            node_unsupported(n, "only 2-D windows are supported (kernel_shape has " +
+                                    std::to_string(kernel.size()) + " dims)");
         }
         w.kH = checked_int(n, kernel[0], "kernel_shape");
         w.kW = checked_int(n, kernel[1], "kernel_shape");
@@ -252,8 +261,8 @@ Window2D window_attrs(const GraphNode& n, bool kernel_required) {
             node_error(n, "pads must have 4 values [top, left, bottom, right]");
         }
         if (pads[0] != pads[2] || pads[1] != pads[3]) {
-            node_error(n, "asymmetric pads " + shape_str(pads) +
-                              " are not supported (begin must equal end)");
+            node_unsupported(n, "asymmetric pads " + shape_str(pads) +
+                                    " are not supported (begin must equal end)");
         }
         w.pH = checked_int(n, pads[0], "pads");
         w.pW = checked_int(n, pads[1], "pads");
@@ -265,45 +274,76 @@ bool has_used_output(const GraphNode& n, std::size_t index) {
     return n.outputs.size() > index && !n.outputs[index].empty();
 }
 
-// Throws std::runtime_error describing the first reason `n` cannot run.
-void check_node(const GraphNode& n, int64_t opset) {
+bool has_named_input(const GraphNode& n, std::size_t index) {
+    return n.inputs.size() > index && !n.inputs[index].empty();
+}
+
+// Clip-11+ min/max must be scalars. Like ONNX Runtime, a one-element 1-D
+// tensor is accepted as a scalar; anything else is rejected.
+void require_clip_bound_shape(const GraphNode& n, const Tensor& t, const char* what) {
+    const bool scalar = (t.rank() == 0 && t.size() == 1) ||
+                        (t.rank() == 1 && t.shape()[0] == 1);
+    if (!scalar) {
+        node_error(n, std::string(what) + " must be a scalar, got shape " +
+                          shape_str(t.shape()));
+    }
+}
+
+// Transpose `perm` must be a permutation of [0, perm.size()).
+void require_permutation(const GraphNode& n, const std::vector<int64_t>& perm) {
+    std::vector<bool> seen(perm.size(), false);
+    for (int64_t p : perm) {
+        if (p < 0 || p >= static_cast<int64_t>(perm.size()) ||
+            seen[static_cast<std::size_t>(p)]) {
+            node_error(n, "perm " + shape_str(perm) + " is not a permutation of [0, " +
+                              std::to_string(perm.size()) + ")");
+        }
+        seen[static_cast<std::size_t>(p)] = true;
+    }
+}
+
+// Throws describing the first reason `n` cannot run: UnsupportedError for
+// features Crucible does not implement, std::runtime_error for an invalid
+// node. Checks that need input shapes happen in run_node.
+void check_node(const GraphNode& n, const Model& model) {
     if (!is_default_domain(n.domain)) {
-        node_error(n, "operator domain '" + n.domain +
-                          "' is not supported (only the default ONNX domain)");
+        node_unsupported(n, "operator domain '" + n.domain +
+                                "' is not supported (only the default ONNX domain)");
     }
     const auto& ops = supported_op_list();
     if (std::find(ops.begin(), ops.end(), n.op_type) == ops.end()) {
-        throw std::runtime_error(
+        throw UnsupportedError(
             "run_inference: unsupported op_type '" + n.op_type +
             "' on node '" + n.name + "'");
     }
     const std::string& op = n.op_type;
+    const int64_t opset = model.graph.opset;   // 0 = latest semantics
     if (op == "Conv") {
         (void)window_attrs(n, false);
         if (attr_int(n, "group", 1) < 1) node_error(n, "group must be >= 1");
     } else if (op == "MaxPool" || op == "AveragePool") {
         (void)window_attrs(n, true);
         if (attr_int(n, "ceil_mode", 0) != 0) {
-            node_error(n, "ceil_mode=1 is not supported");
+            node_unsupported(n, "ceil_mode=1 is not supported");
         }
         if (op == "MaxPool") {
             if (attr_int(n, "storage_order", 0) != 0) {
-                node_error(n, "storage_order=1 is not supported");
+                node_unsupported(n, "storage_order=1 is not supported");
             }
             if (has_used_output(n, 1)) {
-                node_error(n, "the optional Indices output is not supported");
+                node_unsupported(n, "the optional Indices output is not supported");
             }
         }
     } else if (op == "BatchNormalization") {
         if (attr_int(n, "spatial", 1) != 1) {
-            node_error(n, "spatial=0 is not supported");
+            node_unsupported(n, "spatial=0 is not supported");
         }
         if (attr_int(n, "training_mode", 0) != 0) {
-            node_error(n, "training_mode=1 is not supported (inference only)");
+            node_unsupported(n, "training_mode=1 is not supported (inference only)");
         }
         for (std::size_t i = 1; i < n.outputs.size(); ++i) {
             if (!n.outputs[i].empty()) {
-                node_error(n, "training-mode outputs (running mean/var) are not supported");
+                node_unsupported(n, "training-mode outputs (running mean/var) are not supported");
             }
         }
     } else if (op == "Gelu") {
@@ -313,16 +353,47 @@ void check_node(const GraphNode& n, int64_t opset) {
         }
     } else if (op == "Reshape") {
         if (attr_int(n, "allowzero", 0) != 0) {
-            node_error(n, "allowzero=1 is not supported");
+            node_unsupported(n, "allowzero=1 is not supported");
         }
     } else if (op == "Concat") {
         if (!find_attr(n, "axis")) node_error(n, "missing required attribute 'axis'");
     } else if (op == "Dropout") {
         if (has_used_output(n, 1)) {
-            node_error(n, "the optional mask output is not supported");
+            node_unsupported(n, "the optional mask output is not supported");
         }
-    } else if (op == "Softmax") {
-        (void)opset;  // any axis is supported; semantics depend on opset
+    } else if (op == "Clip") {
+        if (opset != 0 && opset < 11) {
+            // Clip-1/6: bounds are float attributes; there are no bound inputs.
+            if (has_named_input(n, 1) || has_named_input(n, 2)) {
+                node_error(n, "min/max inputs require opset >= 11 (model opset " +
+                                  std::to_string(opset) + ")");
+            }
+            (void)attr_float(n, "min", 0.0f, false);
+            (void)attr_float(n, "max", 0.0f, false);
+        } else {
+            // Clip-11+: bounds are optional inputs 1 and 2; the attributes
+            // were removed and their presence makes the model invalid.
+            for (const char* key : {"min", "max"}) {
+                if (find_attr(n, key)) {
+                    node_error(n, std::string("attribute '") + key +
+                                      "' is not valid at opset >= 11 (pass it as an input)");
+                }
+            }
+            if (n.inputs.size() > 3) node_error(n, "takes at most 3 inputs");
+            for (std::size_t i = 1; i <= 2; ++i) {
+                if (!has_named_input(n, i)) continue;
+                const char* what = i == 1 ? "min" : "max";
+                auto it = model.weights.find(n.inputs[i]);
+                if (it != model.weights.end()) {
+                    require_clip_bound_shape(n, it->second, what);
+                } else if (model.int_initializers.count(n.inputs[i])) {
+                    node_error(n, std::string(what) + " must be float32 like the input, "
+                                      "got an int64 initializer");
+                }
+            }
+        }
+    } else if (op == "Transpose") {
+        if (find_attr(n, "perm")) require_permutation(n, attr_ints(n, "perm", {}));
     }
 }
 
@@ -330,26 +401,24 @@ void check_node(const GraphNode& n, int64_t opset) {
 // Tensor kernels used only by the executor
 // --------------------------------------------------------------------
 
-// Multidirectional (numpy-style) broadcasting Add.
-Tensor broadcast_add(const Tensor& A, const Tensor& B) {
-    if (A.size() == 0 || B.size() == 0) {
-        throw std::invalid_argument(
-            "Add: empty operand (shapes " + shape_str(A.shape()) + " and " +
-            shape_str(B.shape()) + ")");
-    }
+// Multidirectional (numpy-style) broadcasting for the binary arithmetic
+// ops (Add, Sub, Mul, Div). `name` labels shape errors.
+template <typename Op>
+Tensor broadcast_binary(const char* name, const Tensor& A, const Tensor& B, Op op) {
     const auto& as = A.shape();
     const auto& bs = B.shape();
 
     if (as == bs) {
-        Tensor out(as, 0.0f);
-        if (as.empty()) return Tensor({}, std::vector<float>{A.data()[0] + B.data()[0]});
+        Tensor out(as);
         const float* a = A.data();
         const float* b = B.data();
         float* y = out.data();
-        for (int64_t i = 0; i < out.size(); ++i) y[i] = a[i] + b[i];
+        for (int64_t i = 0; i < out.size(); ++i) y[i] = op(a[i], b[i]);
         return out;
     }
 
+    // Align trailing axes; a dimension broadcasts only when it is 1 (a 0
+    // dimension stays 0, as in numpy).
     const std::size_t rank = std::max(as.size(), bs.size());
     std::vector<int64_t> out_shape(rank), a_dims(rank, 1), b_dims(rank, 1);
     for (std::size_t i = 0; i < as.size(); ++i) a_dims[rank - as.size() + i] = as[i];
@@ -357,14 +426,16 @@ Tensor broadcast_add(const Tensor& A, const Tensor& B) {
     for (std::size_t i = 0; i < rank; ++i) {
         if (a_dims[i] != b_dims[i] && a_dims[i] != 1 && b_dims[i] != 1) {
             throw std::invalid_argument(
-                "Add: shapes " + shape_str(as) + " and " + shape_str(bs) +
-                " are not broadcast-compatible");
+                std::string(name) + ": shapes " + shape_str(as) + " and " +
+                shape_str(bs) + " are not broadcast-compatible");
         }
-        out_shape[i] = std::max(a_dims[i], b_dims[i]);
+        out_shape[i] = a_dims[i] == 1 ? b_dims[i] : a_dims[i];
     }
-    if (rank == 0) {
-        return Tensor({}, std::vector<float>{A.data()[0] + B.data()[0]});
-    }
+
+    // rank >= 1 here: two rank-0 operands take the equal-shape path.
+    Tensor out(out_shape);
+    const int64_t total = out.size();
+    if (total == 0) return out;
 
     // Element strides into A/B; 0 along broadcast (size-1) axes.
     std::vector<int64_t> a_st(rank, 0), b_st(rank, 0);
@@ -376,11 +447,9 @@ Tensor broadcast_add(const Tensor& A, const Tensor& B) {
         sb *= b_dims[i];
     }
 
-    Tensor out(out_shape, 0.0f);
     const float* a = A.data();
     const float* b = B.data();
     float* y = out.data();
-    const int64_t total = out.size();
     const int64_t inner = out_shape.back();
     const int64_t a_in = a_st.back();
     const int64_t b_in = b_st.back();
@@ -388,7 +457,7 @@ Tensor broadcast_add(const Tensor& A, const Tensor& B) {
     int64_t a_off = 0, b_off = 0;
     for (int64_t o = 0; o < total; o += inner) {
         for (int64_t k = 0; k < inner; ++k) {
-            y[o + k] = a[a_off + k * a_in] + b[b_off + k * b_in];
+            y[o + k] = op(a[a_off + k * a_in], b[b_off + k * b_in]);
         }
         // Odometer increment over the outer axes.
         for (std::size_t d = rank - 1; d-- > 0;) {
@@ -398,6 +467,52 @@ Tensor broadcast_add(const Tensor& A, const Tensor& B) {
             if (idx[d] < out_shape[d]) break;
             a_off -= a_st[d] * out_shape[d];
             b_off -= b_st[d] * out_shape[d];
+            idx[d] = 0;
+        }
+    }
+    return out;
+}
+
+// Transpose: output axis i is input axis perm[i]. `perm` is a validated
+// permutation of [0, rank).
+Tensor transpose(const Tensor& X, const std::vector<int64_t>& perm) {
+    const auto& s = X.shape();
+    const std::size_t rank = s.size();
+    std::vector<int64_t> in_st(rank);
+    int64_t st = 1;
+    for (std::size_t i = rank; i-- > 0;) {
+        in_st[i] = st;
+        st *= s[i];
+    }
+    // Shape of the output and, per output axis, the stride of the input
+    // axis it walks.
+    std::vector<int64_t> out_shape(rank), src_st(rank);
+    for (std::size_t i = 0; i < rank; ++i) {
+        const auto p = static_cast<std::size_t>(perm[i]);
+        out_shape[i] = s[p];
+        src_st[i] = in_st[p];
+    }
+
+    Tensor out(out_shape);
+    const int64_t total = out.size();
+    if (total == 0) return out;
+    const float* x = X.data();
+    float* y = out.data();
+    if (rank == 0) {
+        y[0] = x[0];
+        return out;
+    }
+    const int64_t inner = out_shape.back();
+    const int64_t x_in = src_st.back();
+    std::vector<int64_t> idx(rank, 0);
+    int64_t off = 0;
+    for (int64_t o = 0; o < total; o += inner) {
+        for (int64_t k = 0; k < inner; ++k) y[o + k] = x[off + k * x_in];
+        for (std::size_t d = rank - 1; d-- > 0;) {
+            ++idx[d];
+            off += src_st[d];
+            if (idx[d] < out_shape[d]) break;
+            off -= src_st[d] * out_shape[d];
             idx[d] = 0;
         }
     }
@@ -459,20 +574,14 @@ public:
         : model_(model), inputs_(inputs) {}
 
     const Tensor& get(const GraphNode& node, const std::string& name) const {
-        if (auto it = owned_.find(name); it != owned_.end()) return it->second;
-        if (auto it = inputs_.find(name); it != inputs_.end()) return it->second;
-        if (auto it = model_.weights.find(name); it != model_.weights.end()) return it->second;
-        if (auto it = model_.graph.unsupported_initializers.find(name);
-            it != model_.graph.unsupported_initializers.end()) {
-            node_error(node, "input '" + name + "' is a " +
-                                 onnx_dtype_name(it->second) +
-                                 " initializer; Crucible tensors are float32 "
-                                 "(int64 only for shape inputs)");
+        const Tensor& t = lookup(node, name);
+        // The data-less default Tensor() is not an ONNX value (a scalar has
+        // one element); kernels would read past it, so reject it here.
+        if (t.rank() == 0 && t.size() == 0) {
+            node_error(node, "input '" + name + "' is an empty placeholder tensor "
+                                 "(rank 0 with no data)");
         }
-        throw std::runtime_error(
-            "run_inference: tensor '" + name + "' (input of " +
-            node_label(node) + ") is neither a graph input, an initializer, "
-            "nor a prior node's output");
+        return t;
     }
 
     const Tensor& input(const GraphNode& node, std::size_t i) const {
@@ -483,7 +592,7 @@ public:
     }
 
     bool has_input(const GraphNode& node, std::size_t i) const {
-        return node.inputs.size() > i && !node.inputs[i].empty();
+        return has_named_input(node, i);
     }
 
     void put(const GraphNode& node, Tensor t) {
@@ -525,6 +634,28 @@ public:
     }
 
 private:
+    const Tensor& lookup(const GraphNode& node, const std::string& name) const {
+        if (auto it = owned_.find(name); it != owned_.end()) return it->second;
+        if (auto it = inputs_.find(name); it != inputs_.end()) return it->second;
+        if (auto it = model_.weights.find(name); it != model_.weights.end()) return it->second;
+        if (auto it = model_.graph.unsupported_initializers.find(name);
+            it != model_.graph.unsupported_initializers.end()) {
+            node_unsupported(node, "input '" + name + "' is a " +
+                                       onnx_dtype_name(it->second) +
+                                       " initializer; Crucible tensors are float32 "
+                                       "(int64 only for shape inputs)");
+        }
+        if (model_.int_initializers.count(name)) {
+            node_unsupported(node, "input '" + name + "' is an int64 initializer, "
+                                       "used here as data; Crucible tensors are "
+                                       "float32 (int64 only for shape inputs)");
+        }
+        throw std::runtime_error(
+            "run_inference: tensor '" + name + "' (input of " +
+            node_label(node) + ") is neither a graph input, an initializer, "
+            "nor a prior node's output");
+    }
+
     const Model& model_;
     const std::unordered_map<std::string, Tensor>& inputs_;
     std::unordered_map<std::string, Tensor> owned_;
@@ -595,7 +726,8 @@ Tensor run_node(const GraphNode& node, const Model& model, const TensorEnv& env)
                 C = Cin;
             } else {
                 // Unidirectional broadcast of C to (M, N).
-                C = broadcast_add(Tensor(mn, 0.0f), Cin);
+                C = broadcast_binary("Gemm C", Tensor(mn), Cin,
+                                     [](float a, float b) { return a + b; });
                 if (C.shape() != mn) {
                     node_error(node, "C of shape " + shape_str(Cin.shape()) +
                                          " cannot be broadcast to " + shape_str(mn));
@@ -732,6 +864,9 @@ Tensor run_node(const GraphNode& node, const Model& model, const TensorEnv& env)
             } else if (shape[i] < 0) {
                 node_error(node, "invalid dimension " + std::to_string(shape[i]));
             }
+            if (shape[i] > 0 && known > INT64_MAX / shape[i]) {
+                node_error(node, "target shape " + shape_str(shape) + " overflows int64");
+            }
             known *= shape[i];
         }
         if (neg_idx != -1) {
@@ -743,8 +878,58 @@ Tensor run_node(const GraphNode& node, const Model& model, const TensorEnv& env)
         }
         return X.reshape(shape);
     }
-    if (op == "Add") {
-        return broadcast_add(env.input(node, 0), env.input(node, 1));
+    if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+        const Tensor& A = env.input(node, 0);
+        const Tensor& B = env.input(node, 1);
+        const char* name = op.c_str();
+        if (op == "Add") return broadcast_binary(name, A, B, [](float a, float b) { return a + b; });
+        if (op == "Sub") return broadcast_binary(name, A, B, [](float a, float b) { return a - b; });
+        if (op == "Mul") return broadcast_binary(name, A, B, [](float a, float b) { return a * b; });
+        return broadcast_binary(name, A, B, [](float a, float b) { return a / b; });
+    }
+    if (op == "Clip") {
+        // Absent bounds behave like numeric_limits lowest()/max(), as the
+        // spec and ONNX Runtime define them (so +-inf inputs are clamped
+        // to +-FLT_MAX). NaN inputs propagate; min > max yields max.
+        float lo = std::numeric_limits<float>::lowest();
+        float hi = std::numeric_limits<float>::max();
+        if (opset != 0 && opset < 11) {
+            lo = attr_float(node, "min", lo, false);
+            hi = attr_float(node, "max", hi, false);
+        } else {
+            if (env.has_input(node, 1)) {
+                const Tensor& t = env.input(node, 1);
+                require_clip_bound_shape(node, t, "min");
+                lo = t.data()[0];
+            }
+            if (env.has_input(node, 2)) {
+                const Tensor& t = env.input(node, 2);
+                require_clip_bound_shape(node, t, "max");
+                hi = t.data()[0];
+            }
+        }
+        Tensor out = env.input(node, 0);
+        float* y = out.data();
+        for (int64_t i = 0; i < out.size(); ++i) y[i] = std::min(std::max(y[i], lo), hi);
+        return out;
+    }
+    if (op == "Transpose") {
+        const Tensor& X = env.input(node, 0);
+        const int64_t rank = X.rank();
+        std::vector<int64_t> perm;
+        if (find_attr(node, "perm")) {
+            perm = attr_ints(node, "perm", {});
+            if (static_cast<int64_t>(perm.size()) != rank) {
+                node_error(node, "perm " + shape_str(perm) + " has " +
+                                     std::to_string(perm.size()) +
+                                     " entries for an input of rank " +
+                                     std::to_string(rank));
+            }
+            require_permutation(node, perm);
+        } else {
+            for (int64_t d = rank; d-- > 0;) perm.push_back(d);   // reverse dims
+        }
+        return transpose(X, perm);
     }
     if (op == "Concat") {
         std::vector<const Tensor*> parts;
@@ -787,7 +972,7 @@ std::vector<std::string> check_model(const Model& model) {
     }
     for (const auto& node : model.graph.node) {
         try {
-            check_node(node, model.graph.opset);
+            check_node(node, model);
         } catch (const std::exception& e) {
             problems.emplace_back(e.what());
         }
@@ -836,7 +1021,7 @@ Tensor run_inference(const Model& model,
     for (std::size_t pos = 0; pos < order.size(); ++pos) {
         check_deadline("between nodes");
         const GraphNode& node = nodes[order[pos]];
-        check_node(node, model.graph.opset);
+        check_node(node, model);
         env.put(node, run_node(node, model, env));
         const std::string& out = node.outputs[0];
         if (out != result_name && !last_use.count(out)) env.release(out);
