@@ -20,7 +20,7 @@ flowchart LR
   subgraph Engine["Native engine (engine/, C++17)"]
     Parser[Hermetic ONNX<br/>protobuf parser]
     Exec[Graph executor<br/>topo order, buffer release]
-    Ops[20 operators<br/>Eigen GEMM, im2col]
+    Ops[25 operators<br/>Eigen GEMM, im2col]
     CABI[C ABI<br/>libcrucible]
   end
   CLI[Rust CLI cli/] --> CABI
@@ -36,7 +36,7 @@ flowchart LR
 |---|---|---|
 | ONNX parser (`engine/src/onnx_parser.cpp`) | Protobuf wire-format reader, ModelProto/GraphProto/NodeProto/TensorProto/ValueInfoProto decoding | none (no libprotobuf) |
 | Executor (`engine/src/executor.cpp`) | Kahn topological order, zero-copy tensor lookup, last-use buffer release, static `check_model` | none |
-| Operators (`engine/src/ops/`) | Conv (im2col, 1x1 and depthwise fast paths), pooling, BatchNorm, activations, broadcasting Add, Concat, Reshape/Flatten | Eigen 3.4 for dense GEMM |
+| Operators (`engine/src/ops/`, `executor.cpp`) | Conv (im2col, 1x1 and depthwise fast paths), pooling, BatchNorm, activations, numpy-broadcast Add/Sub/Mul/Div, Clip, Transpose, Concat, Reshape/Flatten | Eigen 3.4 for dense GEMM |
 | Python bindings | `crucible_py` API surface | pybind11 |
 | C ABI + Rust CLI | `c_api.h`, `cli/` | — |
 | WASM runtime (`wasm/`) | Separate Rust ONNX parser + 5 kernels | wasm-bindgen |
@@ -45,15 +45,18 @@ flowchart LR
 
 ## Native engine
 
-* **Tensor**: float32, row-major, owns a `std::vector<float>`; rank-0 scalars supported. Int64 initializers are kept separately (shape inputs for Reshape).
-* **Parser**: reads `opset_import`, node `domain`, graph input/output types and shapes. Rejects external-data initializers; records unsupported-dtype initializers so failures name the tensor.
+* **Build**: every source compiles once into an OBJECT library (`crucible_objects`, which carries the warning/`-Werror`/`-march` flags). The static `crucible_core` (tests, Python module) and, with `-DCRUCIBLE_BUILD_SHARED=ON`, the shared `libcrucible` exporting the C ABI are both linked from those objects.
+* **Tensor**: float32, row-major, owns a `std::vector<float>`; rank-0 scalars hold one element (only a default-constructed `Tensor()` is data-less, and the executor rejects it as an input). Int64 initializers are kept separately (shape inputs for Reshape).
+* **Parser**: reads `opset_import`, node `domain`, graph input/output types and shapes, and each attribute's declared type (attributes of a type the engine can't use become `Unsupported` and are rejected, never defaulted). Rejects external-data initializers; records unsupported-dtype initializers so failures name the tensor.
 * **Executor**: validates graph inputs (presence, float32, declared static dims), orders nodes once per run, resolves initializers and caller inputs in place, owns only intermediates and frees each after its last consumer. `Model` is never mutated, so concurrent runs are safe; the Python binding releases the GIL.
-* **Unsupported features are rejected, never approximated**: non-default domains, dilations ≠ 1, asymmetric pads, `auto_pad=SAME_*`, `ceil_mode`, MaxPool indices, BatchNorm training mode, non-float inputs. `check_model()` reports the same reasons statically at upload time.
-* **Opset-dependent semantics** implemented: Softmax (opset < 13 2-D coercion vs ≥ 13 per-axis), Gelu `approximate`, AveragePool `count_include_pad`.
+* **Unsupported features are rejected, never approximated**: non-default domains, dilations ≠ 1, asymmetric pads, `auto_pad=SAME_*`, `ceil_mode`, MaxPool indices, BatchNorm training mode, non-float inputs, non-scalar Clip bounds, invalid Transpose `perm`. They raise `UnsupportedError`, which the C ABI maps to `CRUCIBLE_ERR_UNSUPPORTED` by exception type. `check_model()` reports the same reasons statically at upload time.
+* **Opset-dependent semantics** implemented: Softmax (opset < 13 2-D coercion vs ≥ 13 per-axis), Clip (opset < 11 `min`/`max` attributes vs ≥ 11 optional scalar inputs; absent bounds are ±FLT_MAX like ONNX Runtime), Gelu `approximate`, AveragePool `count_include_pad`.
 
-Supported ops: Add, AveragePool, BatchNormalization, Concat, Conv, Dropout,
-Elu, Flatten, Gelu, Gemm, GlobalAveragePool, Identity, LeakyRelu, MatMul,
-MaxPool, Relu, Reshape, Sigmoid, Softmax, Tanh. MatMul is rank-2 only.
+Supported ops: Add, AveragePool, BatchNormalization, Clip, Concat, Conv, Div,
+Dropout, Elu, Flatten, Gelu, Gemm, GlobalAveragePool, Identity, LeakyRelu,
+MatMul, MaxPool, Mul, Relu, Reshape, Sigmoid, Softmax, Sub, Tanh, Transpose.
+MatMul is rank-2 only. Add/Sub/Mul/Div and Gemm's `C` share one numpy
+broadcasting kernel (including 0-sized dimensions).
 
 ## Execution backends and honesty rules
 

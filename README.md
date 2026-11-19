@@ -8,7 +8,7 @@ Crucible is an ONNX inference engine written from scratch in C++17, together
 with the code that turns it into a small model-serving product:
 
 * a **native engine** with a hand-written protobuf parser, a graph executor
-  and 20 operators, checked against ONNX Runtime on real models;
+  and 25 operators, checked against ONNX Runtime on real models;
 * a **FastAPI service** where users upload ONNX models, inspect them and run
   inference on the native engine through pybind11;
 * a **Rust CLI** over the engine's C ABI;
@@ -39,7 +39,7 @@ flowchart LR
     Auth --> DB[(SQLite / Postgres)]
   end
   subgraph Engine["engine/ — C++17"]
-    Parser[ONNX parser] --> Exec[Graph executor] --> Ops[20 ops, Eigen GEMM]
+    Parser[ONNX parser] --> Exec[Graph executor] --> Ops[25 ops, Eigen GEMM]
     CABI[C ABI]
   end
   UI -- "/convert /infer" --> Auth
@@ -55,15 +55,17 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 |---|---|
 | Protobuf wire-format parser for ONNX (no libprotobuf) | Eigen 3.4 (dense matrix multiply) |
 | Graph executor: topological order, zero-copy weights, intermediates freed after last use, static support checks | pybind11, GoogleTest |
-| Operators: Conv (im2col + GEMM, 1×1 and depthwise fast paths), pooling, BatchNorm, numpy-broadcast Add, Softmax, Gemm, … | ONNX Runtime and `onnx`, used only as the test reference and validator |
+| Operators: Conv (im2col + GEMM, 1×1 and depthwise fast paths), pooling, BatchNorm, numpy-broadcast Add/Sub/Mul/Div, Clip, Transpose, Softmax, Gemm, … | ONNX Runtime and `onnx`, used only as the test reference and validator |
 | C ABI, Rust CLI, Rust/WASM interpreter | FastAPI, SQLAlchemy, React, wasm-bindgen |
 | API: auth, model ownership, upload validation, limits | |
 
 ## Supported ONNX operators
 
-**Native engine (20):** Add, AveragePool, BatchNormalization, Concat, Conv,
-Dropout, Elu, Flatten, Gelu, Gemm, GlobalAveragePool, Identity, LeakyRelu,
-MatMul, MaxPool, Relu, Reshape, Sigmoid, Softmax, Tanh.
+**Native engine (25):** Add, AveragePool, BatchNormalization, Clip, Concat,
+Conv, Div, Dropout, Elu, Flatten, Gelu, Gemm, GlobalAveragePool, Identity,
+LeakyRelu, MatMul, MaxPool, Mul, Relu, Reshape, Sigmoid, Softmax, Sub, Tanh,
+Transpose. Scalars (rank-0 tensors) are supported throughout, including 0-d
+numpy arrays passed to the Python module.
 
 The following are **rejected with an error that names the node and the
 attribute**, rather than being computed incorrectly:
@@ -72,11 +74,13 @@ attribute**, rather than being computed incorrectly:
 * `dilations ≠ 1`, asymmetric `pads`, `auto_pad=SAME_*`, `ceil_mode`, and 3-D or 1-D windows;
 * MaxPool `Indices` output, BatchNorm training mode;
 * MatMul on tensors that aren't rank 2;
-* non-float32 graph inputs, initializers stored as external data, and inputs that contradict the model's declared static shape.
+* non-float32 graph inputs, initializers stored as external data, and inputs that contradict the model's declared static shape;
+* attributes whose declared type doesn't match what the operator expects (e.g. a tensor-typed `alpha`), non-scalar Clip bounds, and a Transpose `perm` that isn't a permutation.
 
 Semantics that depend on the opset are handled: Softmax before and after
-opset 13, Gelu `approximate`, and AveragePool `count_include_pad`. Only the
-first graph output is returned.
+opset 13, Clip bounds as attributes (opset < 11) or optional inputs (≥ 11),
+Gelu `approximate`, and AveragePool `count_include_pad`. Only the first graph
+output is returned.
 
 **WASM runtime (5):** MatMul, Add, Relu, Sigmoid, Softmax. That's enough for
 the fraud model but not for any CNN, and the UI says so.
@@ -88,7 +92,7 @@ the fraud model but not for any CNN, and the UI says so.
 | `models/fraud/fraud_detector.onnx` (logistic regression: MatMul → Add → Sigmoid) | 13 | max abs diff ≤ 1e-5 |
 | `models/resnet18.onnx` (ONNX model zoo) | 7 | rtol/atol 1e-3, same top-1 |
 | `models/mobilenet_v2.onnx` (ONNX model zoo) | 7 | rtol/atol 1e-3, same top-1 |
-| 67 single-operator graphs (broadcasting, groups, padding, axes, opsets) | 11–20 | rtol 1e-4, atol 1e-5 |
+| 116 single-operator and small graphs (broadcasting incl. scalars and 0-sized dims, groups, padding, axes, Clip bounds, permutations, opsets) | 6–20 | rtol 1e-4, atol 1e-5 |
 
 These are all in `engine/tests/python/test_parity.py`, which also checks that
 unsupported features are rejected and that the resource limits for untrusted
@@ -99,20 +103,22 @@ tested.
 
 | Suite | What it checks | Count |
 |---|---|---|
-| `ctest` (GoogleTest) | Tensor, parser, each operator, executor | 143 |
-| `engine/tests/python/test_parity.py` | Native engine vs ONNX Runtime, rejections, resource limits | 75 |
-| `server/tests` | API, auth, ownership, quotas, rate limits; `/infer` output vs onnxruntime | 78 |
-| `wasm/` `cargo test` | WASM kernels, 12 ORT-generated fixtures, malformed/oversized inputs | 24 |
-| `cli/` `cargo test` | CLI argument handling | 2 |
+| `ctest` (GoogleTest) | Tensor, parser, each operator, executor, C ABI | 172 |
+| `engine/tests/python/test_parity.py` | Native engine vs ONNX Runtime, rejections, resource limits | 133 |
+| `server/tests` | API, auth (JWT algorithm/claim checks, legacy hashes), ownership, quotas, rate limits, migrations vs models; `/infer` output vs onnxruntime | 84 |
+| `wasm/` `cargo test` | WASM kernels, 12 ORT-generated fixtures, malformed/oversized/non-SSA graphs | 26 |
+| `cli/` `cargo test` | Arguments and exit codes, input JSON, benchmark percentiles, end-to-end `run`/`info`/`validate`/`benchmark` | 10 |
 
 CI ([`ci-engine.yml`](.github/workflows/ci-engine.yml)):
 
 * builds the engine and Python module on Ubuntu (GCC, `-Werror`) and Windows (MSVC);
 * runs `ctest` and the parity suite on both;
-* on Linux, also runs the server tests against the **real** native module (`CRUCIBLE_REQUIRE_NATIVE=1`, so a missing build fails instead of skipping), then builds and smoke-tests the CLI.
+* on Linux, also runs the server tests against the **real** native module (`CRUCIBLE_REQUIRE_NATIVE=1`, so a missing build fails instead of skipping), then builds, clippy-checks, smoke-tests and tests the CLI;
+* lints all Python with ruff, and builds the server Docker image that Render deploys and probes its `/health`.
 
-`ci-rust.yml` runs the WASM tests and clippy; `ci-web.yml` runs type-check,
-lint and build.
+`ci-rust.yml` runs the WASM tests and clippy (native and `wasm32`);
+`ci-web.yml` runs type-check, lint and build on Node 22 and 24, and builds and
+probes the web Docker image.
 
 ## Security
 
@@ -126,7 +132,8 @@ Uploaded models, tensors and credentials are treated as untrusted input.
 | Large uploads and graphs | 50 MB upload cap, graph node limit, one analysis at a time, parser memory about 2× the file size |
 | Disk and storage abuse | Per-user model-count and byte quotas; UUID filenames; deletes contained to the model directory |
 | Huge inputs or outputs | Input and output element caps (413), batch totals capped |
-| Account abuse | bcrypt; no email-enumeration timing difference; login/register rate limits; API keys stored as SHA-256 hashes, revocable, rate-limited |
+| Account abuse | bcrypt (passwords 8–72 bytes, so nothing is silently truncated); no email-enumeration timing difference; login/register rate limits; API keys stored as SHA-256 hashes, revocable, rate-limited |
+| Forged tokens | PyJWT, HS256 only; `alg: none`, other algorithms and tokens missing `exp`/`iat`/`sub` are rejected |
 | Cross-user access | Every model, log and fraud record is scoped to its owner (404 otherwise) |
 | Browser | CSP, `frame-ancestors 'none'`, `nosniff`; the WASM runtime caps tensor sizes and turns malformed files into errors, not panics |
 
@@ -251,6 +258,19 @@ There is no fallback that fakes results. Endpoint reference:
 cd web && npm ci
 VITE_API_URL=http://localhost:8000 npm run dev
 ```
+
+### Full stack (Docker Compose)
+
+```bash
+CRUCIBLE_SECRET_KEY=$(openssl rand -hex 32) GF_ADMIN_PASSWORD=change-me \
+    docker compose up --build        # or: make docker-up
+```
+
+Postgres, the API (native engine, migrations applied on start) on `:8000`, the
+server-rendered web app on `:3000`, Prometheus on `:9090` (scraping
+`/metrics`) and Grafana on `:3001` with Prometheus already configured as its
+data source. `VITE_API_URL` is a build argument of the web image, because Vite
+inlines it into the client bundle.
 
 ### CLI
 
