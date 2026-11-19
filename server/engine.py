@@ -165,6 +165,9 @@ async def run_native(model_path: Path, input_name: str, arr: np.ndarray,
     except BaseException:
         _SLOTS.release()
         raise
+    # The worker releases the slot, but a future cancelled while still queued
+    # (backstop timeout or request cancellation) never reaches the worker.
+    fut.add_done_callback(lambda f: _SLOTS.release() if f.cancelled() else None)
     limit_error = getattr(module, "ResourceLimitError", ())
     try:
         return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout_sec)

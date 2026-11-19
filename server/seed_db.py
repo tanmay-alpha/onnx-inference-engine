@@ -25,7 +25,7 @@ from sqlalchemy import select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from server import database, validator  # noqa: E402
-from server.auth import hash_password  # noqa: E402
+from server.auth import BCRYPT_MAX_PASSWORD_BYTES, hash_password  # noqa: E402
 from server.config import get_settings  # noqa: E402
 
 DEMO_MODELS = [
@@ -79,6 +79,8 @@ def main() -> None:
     password = os.environ.get("SEED_PASSWORD")
     if not password:
         sys.exit("Set SEED_PASSWORD (and optionally SEED_EMAIL) to seed the demo account.")
+    if len(password.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+        sys.exit(f"SEED_PASSWORD must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes (bcrypt limit).")
     database.init_db()
     owner_id = _ensure_user(email, password)
     model_dir = Path(os.environ.get("CRUCIBLE_MODEL_DIR", get_settings().CRUCIBLE_MODEL_DIR))

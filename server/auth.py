@@ -22,11 +22,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import bcrypt
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
 
 from server.config import get_settings
@@ -39,7 +39,11 @@ ACCESS_TOKEN_EXPIRE_MINUTES = settings.CRUCIBLE_TOKEN_EXPIRE_MINUTES
 API_KEY_PREFIX = settings.CRUCIBLE_API_KEY_PREFIX
 KEY_PREFIX_DISPLAY_LEN = 12
 
-_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# bcrypt only reads the first 72 bytes of a password. New passwords longer
+# than that are refused at registration (422) so two distinct passwords can
+# never share a hash; see hash_password / verify_password.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+
 _bearer = HTTPBearer(auto_error=False)
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -55,13 +59,22 @@ class Token(BaseModel):
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=8, max_length=BCRYPT_MAX_PASSWORD_BYTES,
+                          description="8-72 characters and at most 72 bytes as UTF-8 (bcrypt limit)")
     full_name: Optional[str] = Field(default=None, max_length=255)
+
+    @field_validator("password")
+    @classmethod
+    def _fits_bcrypt(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+            raise ValueError(f"password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes as UTF-8")
+        return v
 
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    # 128 = the registration limit before the 72-byte rule; older accounts may have such passwords.
+    password: str = Field(..., max_length=128)
 
 
 class UserResponse(BaseModel):
@@ -112,11 +125,25 @@ class Principal:
 # Password / token / key helpers
 # ---------------------------------------------------------------------------
 def hash_password(password: str) -> str:
-    return _pwd_context.hash(password)
+    """bcrypt ($2b$, 12 rounds). Raises ValueError above 72 UTF-8 bytes (never truncates)."""
+    secret = password.encode("utf-8")
+    if len(secret) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise ValueError(f"password exceeds {BCRYPT_MAX_PASSWORD_BYTES} bytes")
+    return bcrypt.hashpw(secret, bcrypt.gensalt()).decode("ascii")
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return _pwd_context.verify(plain, hashed)
+    """Check ``plain`` against a bcrypt hash (including hashes written by passlib).
+
+    Accounts created before the 72-byte rule may have longer passwords; passlib
+    hashed only their first 72 bytes, so the input is cut the same way here.
+    New hashes never cover more than 72 bytes, so for them a longer input can
+    only match if its first 72 bytes are the entire password.
+    """
+    try:
+        return bcrypt.checkpw(plain.encode("utf-8")[:BCRYPT_MAX_PASSWORD_BYTES], hashed.encode("ascii"))
+    except ValueError:  # malformed or non-bcrypt stored hash
+        return False
 
 
 # Hash of a random password, computed once at import. Login verifies against
@@ -139,8 +166,11 @@ def create_access_token(user_id: str, email: str, is_admin: bool = False) -> str
 
 def _decode_user_id(token: str) -> Optional[str]:
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except JWTError:
+        # Only HS256 is accepted ("none" and every other algorithm are rejected);
+        # exp, iat and sub must be present.
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM],
+                             options={"require": ["exp", "iat", "sub"]})
+    except jwt.PyJWTError:
         return None
     sub = payload.get("sub")
     return sub if isinstance(sub, str) and sub else None

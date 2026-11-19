@@ -69,11 +69,14 @@ COPY --from=cpp-builder /crucible/build/python/ /crucible/native/
 # Fail the build if the shipped module does not load in this image.
 RUN python -c "import crucible_py; print('crucible_py ops:', len(crucible_py.supported_ops()))"
 
+# /crucible/data is the working directory, so the default
+# DATABASE_URL (sqlite+aiosqlite:///./crucible.db) is writable by the
+# unprivileged user; production sets DATABASE_URL to Postgres.
 RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin crucible \
-    && mkdir -p /crucible/models \
-    && chown -R crucible:crucible /crucible/models
+    && mkdir -p /crucible/models /crucible/data \
+    && chown -R crucible:crucible /crucible/models /crucible/data
 
-WORKDIR /crucible
+WORKDIR /crucible/data
 USER crucible
 EXPOSE 8000
 

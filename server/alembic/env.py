@@ -1,13 +1,16 @@
-"""Alembic environment configuration for Crucible."""
-from logging.config import fileConfig
-from sqlalchemy import create_engine
-from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncConnection
-from alembic import context
+"""Alembic environment configuration for Crucible.
 
+The database URL comes from ``DATABASE_URL`` (or ``CRUCIBLE_DB_PATH``),
+normalised exactly like the server does; alembic.ini carries no URL.
+"""
 import os
 import sys
+from logging.config import fileConfig
+
+from alembic import context
 from dotenv import load_dotenv
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 load_dotenv()
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
@@ -16,8 +19,9 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, root_dir)
 
-from server.database import Base, _get_database_url, _prep_name_func
-from server.models import User, ApiKey, ModelRecord, InferenceLog, FraudCase  # noqa: F401
+# server.database defines every ORM model on Base.
+from server.database import Base, _get_database_url, _prep_name_func  # noqa: E402
+
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

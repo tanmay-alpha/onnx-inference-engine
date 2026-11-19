@@ -68,6 +68,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from server import database, engine, logging_config, metrics, ratelimit, validator
 from server.auth import (
@@ -331,7 +332,12 @@ async def register(user_in: UserCreate, request: Request) -> UserResponse:
             full_name=user_in.full_name,
         )
         session.add(user)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            # A concurrent registration of the same email won the unique index.
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="Email already registered") from None
         await session.refresh(user)
         return _user_response(user)
 

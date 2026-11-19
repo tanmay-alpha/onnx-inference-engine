@@ -5,15 +5,22 @@ they skip without crucible_py unless CRUCIBLE_REQUIRE_NATIVE=1.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import bcrypt
+import jwt
 import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from sqlalchemy.orm import Session
 
-from server import database, engine, main, validator
+from server import auth, database, engine, main, validator
 from server.tests.helpers import (
     conv_bytes,
     files_in,
@@ -50,7 +57,7 @@ def test_ready_requires_native_engine(client) -> None:
 
 def test_operators_public_and_complete(client) -> None:
     body = client.get("/operators").json()
-    assert body["count"] == len(body["supported"]) == 20
+    assert body["count"] == len(body["supported"]) == len(engine.supported_ops())
     assert {"Conv", "Gemm", "Relu", "Softmax", "GlobalAveragePool"} <= set(body["supported"])
 
 
@@ -107,6 +114,85 @@ def test_login_unknown_email_still_verifies_a_hash(client, monkeypatch) -> None:
     r = client.post("/auth/login", json={"email": "nobody@example.com", "password": "whatever-123"})
     assert r.status_code == 401
     assert calls == [main.DUMMY_PASSWORD_HASH]
+
+
+def _token(payload: dict, key: str = auth.SECRET_KEY, algorithm: str = "HS256") -> str:
+    return jwt.encode(payload, key, algorithm=algorithm)
+
+
+def _unsigned_token(payload: dict) -> str:
+    def seg(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+    return f"{seg({'alg': 'none', 'typ': 'JWT'})}.{seg(payload)}."
+
+
+def test_jwt_only_accepts_hs256_with_server_key_and_required_claims(client, make_user) -> None:
+    headers = make_user("jwt@example.com")
+    assert client.get("/auth/me", headers=headers).status_code == 200
+    user_id = client.get("/auth/me", headers=headers).json()["id"]
+    now = int(time.time())
+    good = {"sub": user_id, "email": "jwt@example.com", "admin": False, "iat": now, "exp": now + 600}
+
+    def status(token: str) -> int:
+        return client.get("/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code
+
+    assert status(_token(good)) == 200
+    assert status(_unsigned_token(good)) == 401                          # alg: none
+    assert status(_token(good, algorithm="HS384")) == 401                # other algorithm, same key
+    assert status(_token(good, key="x" * 64)) == 401                     # wrong key
+    assert status(_token({**good, "iat": now - 1200, "exp": now - 600})) == 401  # expired
+    for claim in ("exp", "iat", "sub"):
+        assert status(_token({k: v for k, v in good.items() if k != claim})) == 401
+
+
+def _insert_user(email: str, hashed_password: str) -> None:
+    with Session(database._get_sync_engine()) as session:
+        session.add(database.User(id=email.split("@")[0], email=email, hashed_password=hashed_password))
+        session.commit()
+
+
+def test_passlib_era_bcrypt_hashes_still_log_in(client) -> None:
+    """Hashes stored by passlib ($2b$, first 72 bytes for longer passwords) keep working."""
+    _insert_user("legacy@example.com", bcrypt.hashpw(b"legacy-password-1", bcrypt.gensalt()).decode())
+    ok = client.post("/auth/login", json={"email": "legacy@example.com", "password": "legacy-password-1"})
+    assert ok.status_code == 200
+    bad = client.post("/auth/login", json={"email": "legacy@example.com", "password": "legacy-password-2"})
+    assert bad.status_code == 401
+    # Registration allowed up to 128 characters before; passlib hashed only the first 72 bytes.
+    long_pw = "L" * 100
+    _insert_user("longpw@example.com", bcrypt.hashpw(long_pw.encode()[:72], bcrypt.gensalt()).decode())
+    assert client.post("/auth/login", json={"email": "longpw@example.com", "password": long_pw}).status_code == 200
+    assert not auth.verify_password("anything", "not-a-bcrypt-hash")
+
+
+def test_registration_rejects_passwords_over_72_bytes(client) -> None:
+    def register(email: str, password: str) -> int:
+        return client.post("/auth/register", json={"email": email, "password": password}).status_code
+
+    assert register("max@example.com", "p" * 72) == 201
+    assert register("ascii@example.com", "p" * 73) == 422
+    assert register("utf8@example.com", "\u20ac" * 25) == 422       # 25 characters, 75 bytes
+    assert register("utf8ok@example.com", "\u20ac" * 24) == 201     # 72 bytes
+    with pytest.raises(ValueError):
+        auth.hash_password("p" * 73)
+    # A 72-byte password is matched only by inputs whose first 72 bytes are that whole password.
+    login = {"email": "max@example.com", "password": "p" * 72}
+    assert client.post("/auth/login", json=login).status_code == 200
+    login["password"] = "p" * 71 + "q"
+    assert client.post("/auth/login", json=login).status_code == 401
+
+
+def test_concurrent_duplicate_registration_is_409(client, monkeypatch) -> None:
+    """The same email registered between the existence check and the commit hits the unique index."""
+    real_hash = main.hash_password
+
+    def _hash_while_racing(password: str) -> str:
+        _insert_user("race@example.com", real_hash(password))
+        return real_hash(password)
+
+    monkeypatch.setattr(main, "hash_password", _hash_while_racing)
+    r = client.post("/auth/register", json={"email": "race@example.com", "password": "correct-horse-1"})
+    assert r.status_code == 409, r.text
 
 
 def test_login_rate_limited_per_ip_and_email(client, make_user) -> None:
@@ -483,7 +569,7 @@ def test_infer_passes_limits_and_backstop_timeout_is_504(client, make_user, monk
     assert seen == {"timeout_ms": 50, "max_tensor_elements": engine.MAX_TENSOR_ELEMENTS,
                     "max_total_elements": engine.MAX_TOTAL_ELEMENTS}
     logs = client.get("/inference/logs", headers=headers).json()["logs"]
-    assert [l["status"] for l in logs] == ["timeout"]
+    assert [entry["status"] for entry in logs] == ["timeout"]
     assert _wait_all_slots_free(2.0)
 
 
@@ -503,7 +589,28 @@ def test_engine_resource_limit_errors_map_to_status(client, make_user, monkeypat
     r = _infer(client, headers, model_id, np.ones((1, 4), np.float32))
     assert r.status_code == status, r.text
     logs = client.get("/inference/logs", headers=headers).json()["logs"]
-    assert [l["status"] for l in logs] == ["timeout" if status == 504 else "error"]
+    assert [entry["status"] for entry in logs] == ["timeout" if status == 504 else "error"]
+
+
+def test_run_cancelled_while_queued_releases_its_slot(monkeypatch) -> None:
+    """A run that times out before a worker picks it up must not leak its inference slot."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    gate = threading.Event()
+    pool.submit(gate.wait, 5)  # occupy the only worker
+    monkeypatch.setattr(engine, "_POOL", pool)
+    monkeypatch.setattr(engine, "crucible_py", _stub_engine(lambda model, inputs, **kw: np.zeros(1, np.float32)))
+
+    async def _attempt() -> None:
+        with pytest.raises(engine.EngineTimeout):
+            await engine.run_native(Path("unused.onnx"), "X", np.zeros(1, np.float32), 0.05)
+        await asyncio.sleep(0)  # let the cancellation reach the queued future
+
+    try:
+        asyncio.run(_attempt())
+        assert _wait_all_slots_free(0.5)
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
 
 
 def _matmul_chain_bytes(n_nodes: int, dim: int) -> bytes:

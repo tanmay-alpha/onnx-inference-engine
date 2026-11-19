@@ -8,7 +8,7 @@ Every endpoint except the public ones below requires **one** of:
 
 | Header | Who |
 | --- | --- |
-| `Authorization: Bearer <jwt>` | a user; token from `POST /auth/login` (expires after `CRUCIBLE_TOKEN_EXPIRE_MINUTES`, default 60) |
+| `Authorization: Bearer <jwt>` | a user; token from `POST /auth/login` — HS256 only (`alg: none` and other algorithms are rejected), signed with `CRUCIBLE_SECRET_KEY`, expires after `CRUCIBLE_TOKEN_EXPIRE_MINUTES` (default 60) |
 | `X-API-Key: <key>` | a user; key from `POST /auth/api-key` (stored as SHA-256; revoked/expired keys are rejected) |
 | `X-API-Key: <CRUCIBLE_API_KEY>` | the optional operator key from the server environment; sees every user's data; cannot manage user API keys |
 
@@ -32,7 +32,7 @@ Liveness. Always `200` while the process serves requests.
 
 ### `GET /operators`
 ```json
-{"supported": ["Add", "AveragePool", "BatchNormalization", "..."], "count": 20}
+{"supported": ["Add", "AveragePool", "BatchNormalization", "..."], "count": 25}
 ```
 
 ### `GET /metrics`
@@ -40,8 +40,8 @@ Prometheus text format: `crucible_inference_requests_total{engine,status}`, `cru
 
 ## Accounts and keys
 
-- `POST /auth/register` — `{"email": "...", "password": "<8-128 chars>", "full_name": "optional"}` → `201` user; `409` if the email exists (case-insensitive).
-- `POST /auth/login` — `{"email": "...", "password": "..."}` → `{"access_token": "...", "token_type": "bearer", "expires_in": 3600}`; `401` on bad credentials (unknown emails take the same bcrypt check as wrong passwords).
+- `POST /auth/register` — `{"email": "...", "password": "<8-72 chars, at most 72 bytes as UTF-8>", "full_name": "optional"}` → `201` user; `409` if the email exists (case-insensitive); `422` for a password outside those bounds. Passwords are stored as bcrypt hashes, and bcrypt reads only 72 bytes, so longer passwords are refused rather than silently truncated.
+- `POST /auth/login` — `{"email": "...", "password": "..."}` (password ≤ 128 chars) → `{"access_token": "...", "token_type": "bearer", "expires_in": 3600}`; `401` on bad credentials (unknown emails take the same bcrypt check as wrong passwords). Accounts registered before the 72-byte rule (up to 128 characters) still log in: as when they were hashed, only the first 72 bytes are compared.
 - `GET /auth/me` → `{"id", "email", "full_name", "is_active", "is_admin", "created_at"}`.
 - `POST /auth/api-key` — `{"name": "ci", "expires_in_days": 90 | null}` → key info plus `full_key` (shown once).
 - `GET /auth/api-keys` → `[{"id", "name", "key_prefix", "is_active", "rate_limit", "last_used", "created_at", "expires_at"}]`. `rate_limit` (default 100) is the key's budget in inference requests per minute on `/infer` and `/inference/batch` (each batch item counts); beyond it → `429` + `Retry-After`. JWT callers have no per-minute limit.

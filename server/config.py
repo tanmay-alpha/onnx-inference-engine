@@ -43,7 +43,7 @@ class Settings(BaseSettings):
 
     # -- Authentication -------------------------------------------------------
     CRUCIBLE_SECRET_KEY: str = Field(default=DEV_SECRET_KEY, description="JWT signing secret")
-    CRUCIBLE_TOKEN_EXPIRE_MINUTES: int = Field(default=60)
+    CRUCIBLE_TOKEN_EXPIRE_MINUTES: int = Field(default=60, ge=1, description="JWT lifetime")
     CRUCIBLE_API_KEY: str = Field(
         default="",
         description="Optional operator key (X-API-Key). Empty disables operator access; "

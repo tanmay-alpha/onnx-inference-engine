@@ -1,11 +1,5 @@
-"""Alembic migration script template.
-
-Each migration file is generated from this template.
-"""
+"""Indexes on foreign keys and (model_id, created_at) of inference_logs."""
 from alembic import op
-import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
-from sqlalchemy.sql import table, column
 
 revision = 'da7b79bcd90d'
 down_revision = '9ab7a332ef6c'

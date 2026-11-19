@@ -6,14 +6,16 @@
 #
 # Test-only dependencies live in requirements-dev.txt.
 
-# Web framework
-fastapi==0.115.0
-uvicorn[standard]==0.30.6
-python-multipart==0.0.32
+# Web framework (starlette pinned explicitly: it carries the multipart / Range
+# DoS fixes, and fastapi only sets a lower bound)
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.34
 
 # Validation / settings
-pydantic==2.8.2
-pydantic-settings==2.3.4
+pydantic==2.14.3
+pydantic-settings==2.16.3
 email-validator==2.2.0
 python-dotenv>=1.0,<2
 
@@ -24,10 +26,10 @@ asyncpg==0.30.0            # postgresql async driver
 psycopg2-binary==2.9.10    # postgresql sync driver
 alembic==1.13.2
 
-# Auth
-bcrypt==4.2.1
-passlib[bcrypt]==1.7.4
-python-jose[cryptography]==3.3.0
+# Auth: bcrypt password hashes (verifies existing passlib $2b$ hashes) and
+# HS256 JWTs via PyJWT (python-jose/passlib were dropped: unmaintained, CVEs).
+bcrypt==5.0.0
+PyJWT==2.15.1
 
 # Model handling (upload checks + metadata fallback when crucible_py is absent)
 onnx>=1.17,<2

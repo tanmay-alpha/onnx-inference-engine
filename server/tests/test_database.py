@@ -1,9 +1,18 @@
-"""Tests for the synchronous CRUD helpers in server.database."""
+"""Tests for the synchronous CRUD helpers in server.database and the Alembic migrations."""
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
+
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from sqlalchemy import create_engine
 
 from server import database
+
+ALEMBIC_DIR = Path(__file__).resolve().parents[1] / "alembic"
 
 
 def _save(model_id: str, owner: str | None) -> None:
@@ -42,8 +51,8 @@ def test_inference_logs_scoped_and_count_usage() -> None:
                            output_shape=None, latency_ms=0.0, backend="crucible-native",
                            status="error", error_message="bad")
     logs = database.get_inference_logs(owner_id=a)
-    assert [l["status"] for l in logs] and {l["status"] for l in logs} == {"success", "error"}
-    ok = next(l for l in logs if l["status"] == "success")
+    assert sorted(entry["status"] for entry in logs) == ["error", "success"]
+    ok = next(entry for entry in logs if entry["status"] == "success")
     assert ok["input_shape"] == [1, 4] and ok["output_shape"] == [1, 3] and ok["backend"] == "crucible-native"
     assert database.get_inference_logs(owner_id=uuid.uuid4().hex) == []
     assert database.get_model("m", owner_id=a)["usage_count"] == 1
@@ -67,3 +76,21 @@ def test_postgres_urls_use_installed_drivers(monkeypatch) -> None:
     url = database._get_database_url()
     assert url == "postgresql+asyncpg://u:p@h/db"
     assert database._sync_url(url) == "postgresql+psycopg2://u:p@h/db"
+
+
+def test_migrations_build_the_orm_schema_on_sqlite(tmp_path, monkeypatch) -> None:
+    """`alembic upgrade head` on an empty SQLite DB matches the ORM models; downgrade undoes it."""
+    db = tmp_path / "migrated.db"
+    monkeypatch.setenv("CRUCIBLE_DB_PATH", str(db))
+    cfg = Config()  # no ini file: keep the test run's logging configuration
+    cfg.set_main_option("script_location", str(ALEMBIC_DIR))
+    command.upgrade(cfg, "head")
+    sync = create_engine(f"sqlite:///{db}")
+    try:
+        with sync.connect() as conn:
+            assert compare_metadata(MigrationContext.configure(conn), database.Base.metadata) == []
+        command.downgrade(cfg, "base")
+        with sync.connect() as conn:
+            assert MigrationContext.configure(conn).get_current_revision() is None
+    finally:
+        sync.dispose()

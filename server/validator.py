@@ -35,10 +35,10 @@ MAX_GRAPH_NODES = get_settings().MAX_GRAPH_NODES
 # Mirror of crucible_py.supported_ops() used only when the native module is
 # unavailable. A test asserts equality with the native list when it is built.
 SUPPORTED_OPS: frozenset[str] = frozenset({
-    "Add", "AveragePool", "BatchNormalization", "Concat", "Conv", "Dropout",
-    "Elu", "Flatten", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
-    "LeakyRelu", "MatMul", "MaxPool", "Relu", "Reshape", "Sigmoid",
-    "Softmax", "Tanh",
+    "Add", "AveragePool", "BatchNormalization", "Clip", "Concat", "Conv", "Div",
+    "Dropout", "Elu", "Flatten", "Gelu", "Gemm", "GlobalAveragePool", "Identity",
+    "LeakyRelu", "MatMul", "MaxPool", "Mul", "Relu", "Reshape", "Sigmoid",
+    "Softmax", "Sub", "Tanh", "Transpose",
 })
 
 _DTYPE_NAMES = {
