@@ -1,5 +1,7 @@
-# Local full stack: Postgres + API (native engine) + web + Prometheus/Grafana.
-#   CRUCIBLE_SECRET_KEY=$(openssl rand -hex 32) docker compose up --build
+# Local full stack: Postgres + API (native engine) + web (SSR, :3000) +
+# Prometheus (:9090) / Grafana (:3001, Prometheus pre-provisioned).
+#   CRUCIBLE_SECRET_KEY=$(openssl rand -hex 32) GF_ADMIN_PASSWORD=change-me \
+#     docker compose up --build
 services:
   postgres:
     image: postgres:16-alpine
@@ -52,11 +54,12 @@ services:
     build:
       context: ./web
       dockerfile: Dockerfile
+      args:
+        # Inlined into the client bundle at build time; the browser calls it.
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     container_name: crucible-web
     ports:
       - "3000:3000"
-    environment:
-      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     depends_on:
       - server
     restart: unless-stopped
@@ -84,6 +87,9 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/crucible.yml:ro
+    depends_on:
+      - prometheus
     restart: unless-stopped
 
 volumes:

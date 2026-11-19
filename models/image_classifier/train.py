@@ -18,7 +18,6 @@ import argparse
 import logging
 import time
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
@@ -256,10 +255,10 @@ def main() -> int:
             onnx_path = export_model(m, output_dir, opset=args.opset)
 
             if not args.skip_validation:
-                meta = validate_onnx_model(onnx_path)
+                validate_onnx_model(onnx_path)
 
             if not args.skip_inference:
-                result = run_test_inference(onnx_path)
+                run_test_inference(onnx_path)
 
             logger.info("Done: %s", onnx_path)
         except Exception as exc:

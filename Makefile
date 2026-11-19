@@ -1,72 +1,73 @@
-.PHONY: help install install-server install-web install-engine submodules test test-server test-web test-engine lint format clean db-upgrade db-migrate docker-up docker-down build-all train-model
+# Crucible build automation. Run from the repository root; `make help` lists targets.
+
+.PHONY: help install install-server install-web install-engine submodules \
+	dev-server dev-web \
+	test test-engine test-server test-web \
+	lint lint-python lint-web format \
+	db-upgrade db-migrate \
+	docker-up docker-down docker-build docker-logs \
+	train-model build-all \
+	wasm wasm-fixtures wasm-test cli cli-test \
+	clean
 
 # Engine build directory (Release, tests + Python bindings + shared lib).
 ENGINE_BUILD ?= build/release
 PYTHON ?= python
 ENGINE_PY_DIR = $(ENGINE_BUILD)/python
 
-# Default target
 help:
-	@echo "╔══════════════════════════════════════════════════╗"
-	@echo "║          🔥 Crucible — Build Automation          ║"
-	@echo "╚══════════════════════════════════════════════════╝"
+	@echo "Crucible - build automation"
 	@echo ""
 	@echo "Setup:"
-	@echo "  make install          Install all dependencies"
-	@echo "  make install-server   Install Python server deps"
-	@echo "  make install-web      Install web frontend deps"
-	@echo "  make install-engine   Build C++ engine, bindings, shared lib (CMake)"
+	@echo "  make install          Install server (runtime + test) and web dependencies"
+	@echo "  make install-server   pip install server/requirements*.txt"
+	@echo "  make install-web      npm ci in web/"
+	@echo "  make install-engine   Build the C++ engine, Python module and shared lib into $(ENGINE_BUILD)"
 	@echo ""
 	@echo "Development:"
-	@echo "  make dev-server       Run FastAPI dev server (port 8000)"
-	@echo "  make dev-web          Run Next.js dev server (port 3000)"
-	@echo "  make dev-all          Run both servers"
+	@echo "  make dev-server       FastAPI on :8000 with the native engine from $(ENGINE_BUILD)"
+	@echo "  make dev-web          Vite dev server for the web app"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test             Run all tests"
-	@echo "  make test-server      Run server tests against the native engine"
+	@echo "  make test             Engine, server and web checks"
+	@echo "  make test-engine      ctest + Python parity tests vs onnxruntime"
+	@echo "  make test-server      Server tests against the native engine"
 	@echo "  make test-web         Type-check + lint the web app"
-	@echo "  make test-engine      Run C++ ctest + Python parity tests vs ORT"
+	@echo "  make wasm-test        cargo test + clippy (native and wasm32) for wasm/"
+	@echo "  make cli-test         Build and test the Rust CLI against the engine"
 	@echo ""
-	@echo "Code Quality:"
-	@echo "  make lint             Run all linters"
-	@echo "  make lint-server      Lint Python code"
-	@echo "  make lint-web         Lint TypeScript"
-	@echo "  make format           Format all code"
+	@echo "Code quality:"
+	@echo "  make lint             ruff (all Python) + eslint (web)"
+	@echo "  make format           Prettier for the web app"
 	@echo ""
 	@echo "Database:"
-	@echo "  make db-upgrade       Apply pending migrations"
-	@echo "  make db-migrate       Generate new migration"
+	@echo "  make db-upgrade       Apply pending Alembic migrations"
+	@echo "  make db-migrate m=msg Autogenerate a migration"
 	@echo ""
 	@echo "Docker:"
-	@echo "  make docker-up        Start full stack with Docker Compose"
-	@echo "  make docker-down      Stop Docker Compose stack"
-	@echo "  make docker-build     Build all Docker images"
+	@echo "  make docker-up        Start the full stack (needs CRUCIBLE_SECRET_KEY, GF_ADMIN_PASSWORD)"
+	@echo "  make docker-down      Stop it"
+	@echo "  make docker-build     Build all images"
+	@echo "  make docker-logs      Follow logs"
 	@echo ""
-	@echo "Fraud model:"
-	@echo "  make train-model      Retrain the fraud model into /tmp/fraud (compare with models/fraud/)"
-	@echo ""
-	@echo "WASM & CLI:"
-	@echo "  make wasm             Build the browser WASM runtime (wasm-pack) into web/public/wasm + wasm/pkg"
+	@echo "Artifacts:"
+	@echo "  make wasm             Build the WASM runtime into web/public/wasm"
 	@echo "  make wasm-fixtures    Regenerate WASM ORT parity fixtures (needs onnx + onnxruntime)"
-	@echo "  make wasm-test        cargo test + clippy (native and wasm32) for wasm/"
 	@echo "  make cli              Build the Rust CLI against the engine shared library"
+	@echo "  make train-model      Retrain the fraud model into /tmp/fraud (compare with models/fraud/)"
+	@echo "  make build-all        Engine + WASM + web production build"
 	@echo ""
-	@echo "Cleanup:"
 	@echo "  make clean            Remove build artifacts"
 
 # ─── Installation ────────────────────────────────────────────────────────────
 
 install: install-server install-web
-	@echo "✓ All dependencies installed"
 
 install-server:
-	cd server && pip install -r requirements.txt
-	@echo "✓ Server dependencies installed"
+	$(PYTHON) -m pip install -r server/requirements.txt -r server/requirements-dev.txt
 
 install-web:
-	cd web && npm install
-	@echo "✓ Web dependencies installed"
+	cd web && npm ci
 
 submodules:
 	git submodule update --init --depth 1 engine/third_party/eigen engine/third_party/googletest engine/third_party/pybind11
@@ -76,24 +77,23 @@ install-engine: submodules
 		-DCRUCIBLE_ENABLE_TESTS=ON -DCRUCIBLE_ENABLE_PYTHON_BINDINGS=ON -DCRUCIBLE_BUILD_SHARED=ON \
 		-DPython_EXECUTABLE="$$(command -v $(PYTHON))"
 	cmake --build $(ENGINE_BUILD) --config Release --parallel
-	@echo "✓ C++ engine built in $(ENGINE_BUILD)"
 
-# ─── Development Servers ─────────────────────────────────────────────────────
+# ─── Development servers ─────────────────────────────────────────────────────
 
+# server/ is imported as a package (`server.main`), so run from the repo root.
 dev-server:
-	cd server && uvicorn main:app --reload --host 0.0.0.0 --port 8000
+	PYTHONPATH="$(ENGINE_PY_DIR):." $(PYTHON) -m uvicorn server.main:app --reload --host 127.0.0.1 --port 8000
 
 dev-web:
 	cd web && npm run dev
 
-dev-all:
-	@echo "Starting all dev servers..."
-	@make -j2 dev-server dev-web
-
 # ─── Testing ─────────────────────────────────────────────────────────────────
 
-test: test-server test-engine
-	@echo "✓ All tests passed"
+test: test-engine test-server test-web
+
+test-engine: install-engine
+	ctest --test-dir $(ENGINE_BUILD) -C Release --output-on-failure
+	CRUCIBLE_PY_DIR="$(ENGINE_PY_DIR)" $(PYTHON) -m pytest engine/tests/python/test_parity.py -q
 
 test-server: install-engine
 	CRUCIBLE_REQUIRE_NATIVE=1 PYTHONPATH="$(ENGINE_PY_DIR):." $(PYTHON) -m pytest server -q
@@ -101,29 +101,17 @@ test-server: install-engine
 test-web:
 	cd web && npm run type-check && npm run lint
 
-test-engine: install-engine
-	ctest --test-dir $(ENGINE_BUILD) -C Release --output-on-failure
-	CRUCIBLE_PY_DIR="$(ENGINE_PY_DIR)" $(PYTHON) -m pytest engine/tests/python/test_parity.py -q
+# ─── Linting / formatting ────────────────────────────────────────────────────
 
-test-all:
-	@echo "Running full test suite..."
-	@make -j2 test-server test-engine test-web
+lint: lint-python lint-web
 
-# ─── Linting ─────────────────────────────────────────────────────────────────
-
-lint: lint-server lint-web
-	@echo "✓ All linting passed"
-
-lint-server:
-	cd server && ruff check . || true
+lint-python:
+	$(PYTHON) -m ruff check .
 
 lint-web:
 	cd web && npm run lint
 
-# ─── Formatting ──────────────────────────────────────────────────────────────
-
 format:
-	cd server && ruff format . || true
 	cd web && npm run format
 
 # ─── Database ────────────────────────────────────────────────────────────────
@@ -132,14 +120,14 @@ db-upgrade:
 	cd server && alembic upgrade head
 
 db-migrate:
-	cd server && alembic revision --autogenerate -m "$(filter-out $@,$(MAKECMDGOALS))"
-	@echo "✓ Migration created — edit the file in server/alembic/versions/ before applying"
+	cd server && alembic revision --autogenerate -m "$(m)"
+	@echo "Migration created: review it in server/alembic/versions/ before applying"
 
 # ─── Docker ──────────────────────────────────────────────────────────────────
 
 docker-up:
-	docker compose up -d
-	@echo "✓ Stack started — web: http://localhost:3000, api: http://localhost:8000"
+	docker compose up -d --build
+	@echo "web: http://localhost:3000  api: http://localhost:8000  grafana: http://localhost:3001"
 
 docker-down:
 	docker compose down
@@ -150,21 +138,13 @@ docker-build:
 docker-logs:
 	docker compose logs -f
 
-# ─── Fraud model ─────────────────────────────────────────────────────────────
+# ─── Artifacts ───────────────────────────────────────────────────────────────
 
 train-model:
-	python models/fraud/train_fraud_model.py --out-dir /tmp/fraud
+	$(PYTHON) models/fraud/train_fraud_model.py --out-dir /tmp/fraud
 
-# ─── Build ───────────────────────────────────────────────────────────────────
-
-build-all: install-engine
-	cd server && pip install -r requirements.txt
+build-all: install-engine wasm
 	cd web && npm run build
-	@echo "✓ All builds complete"
-
-# ─── WASM & CLI ──────────────────────────────────────────────────────────────
-
-.PHONY: wasm wasm-fixtures wasm-test cli cli-test
 
 wasm:
 	bash scripts/build-wasm.sh
@@ -178,8 +158,7 @@ wasm-test:
 	cd wasm && cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 
 # The CLI links libcrucible from $(ENGINE_BUILD) (see cli/build.rs); run it with
-# LD_LIBRARY_PATH=$(ENGINE_BUILD), e.g.
-#   LD_LIBRARY_PATH=build/release cli/target/release/crucible info --model models/resnet18.onnx
+#   LD_LIBRARY_PATH=$(ENGINE_BUILD) cli/target/release/crucible info --model models/resnet18.onnx
 cli: install-engine
 	CRUCIBLE_LIB_DIR=$(abspath $(ENGINE_BUILD)) cargo build --release --manifest-path cli/Cargo.toml
 
@@ -190,9 +169,7 @@ cli-test: install-engine
 # ─── Cleanup ─────────────────────────────────────────────────────────────────
 
 clean:
-	rm -rf $(ENGINE_BUILD) engine/build/
-	cd server && rm -rf __pycache__ .pytest_cache .mypy_cache alembic/versions/__pycache__/
-	cd web && rm -rf dist .next node_modules/.cache
-	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-	find . -type f -name "*.pyc" -delete 2>/dev/null || true
-	@echo "✓ Cleaned"
+	rm -rf $(ENGINE_BUILD) engine/build cli/target wasm/target
+	rm -rf web/.output web/.vercel web/.nitro web/.tanstack web/node_modules/.cache
+	find . -type d \( -name __pycache__ -o -name .pytest_cache -o -name .ruff_cache \) \
+		-not -path "./engine/third_party/*" -prune -exec rm -rf {} + 2>/dev/null || true
